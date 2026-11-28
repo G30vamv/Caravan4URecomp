@@ -368,6 +368,10 @@ OPTIONS: tuple[Option, ...] = (
            label_en="In-game language", label_es="Idioma del juego",
            help_en="Language of the F1 menu and of the monster names. Auto follows Windows.",
            help_es="Idioma del menú F1 y de los nombres de monstruo. Auto sigue el de Windows."),
+    Option("gpu", "system", "Graphics card", "text", "", restart=True, in_game=False,
+           label_en="Card the game uses", label_es="Tarjeta que usa el juego",
+           help_en="Automatic takes the dedicated card when there is one. If the chosen card is gone, the game uses the automatic one.",
+           help_es="Automática usa la tarjeta dedicada si la hay. Si la elegida ya no está, el juego usa la automática."),
     Option("discord_presence", "system", "Integration", "bool", "on", restart=True, in_game=False,
            label_en="Discord Rich Presence", label_es="Presencia enriquecida de Discord",
            help_en="Shows on Discord that you are playing, and for how long.",
@@ -392,6 +396,26 @@ OPTIONS: tuple[Option, ...] = (
 )
 
 _BY_KEY = {option.key: option for option in OPTIONS}
+
+# The graphics profiles: they only set how much is drawn and how, never the window or the layout. "balanced" is the defaults.
+# (Starting points, not measured on a range of PCs.)
+PROFILE_KEYS = ("scale", "antialiasing", "fov", "bloom", "motion_blur", "depth_of_field", "radial_blur", "haze", "dither",
+                "hd_textures", "gpu_thread")
+_BALANCED = {key: _BY_KEY[key].default for key in PROFILE_KEYS if key != "fov"}
+PROFILES: dict[str, dict[str, str]] = {
+    "performance": {**_BALANCED, "scale": "2", "antialiasing": "off", "bloom": "off", "motion_blur": "off", "depth_of_field": "off",
+                    "hd_textures": "off", "gpu_thread": "on"},
+    "balanced": dict(_BALANCED),
+    "quality": {**_BALANCED, "scale": "4"},
+}
+
+
+def profile_of(get) -> str:
+    """The profile the values match (`get(key)` -> value), or "custom"."""
+    for name, values in PROFILES.items():
+        if all(get(key) == value for key, value in values.items()):
+            return name
+    return "custom"
 
 # The mapper builds these names at runtime. They belong to the F1 button mapper.
 INTERNAL_KEYS = frozenset(

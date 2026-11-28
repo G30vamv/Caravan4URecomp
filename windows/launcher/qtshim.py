@@ -45,7 +45,9 @@ RED_HOVER = "#a9493f"
 
 # kind -> (background, hover, text)
 BUTTON_KINDS = {
-    "default": (SLATE, SLATE_HOVER, "#fff6e0"),
+    # (#AARRGGBB) a pane of light over the glass: only the main action of a page is filled with colour
+    "default": ("#14ffffff", "#2effffff", "#fff6e0"),
+    "quiet_danger": ("#14ffffff", RED_HOVER, "#fff6e0"),  # red only under the mouse
     "gold": (GOLD, GOLD_HOVER, "#fff6e0"),
     "teal": (TEAL, TEAL_HOVER, "#fff6e0"),
     "ember": ("#e08e4a", "#eab84c", "#1a1208"),
@@ -294,6 +296,7 @@ class Button(QPushButton):
         self._fg, self._hover_c, self._tc = BUTTON_KINDS[kind]
         self._command = None
         self.glow = 0.0  # 0..1, set by qtanim.Glow on the PLAY button
+        self.fill = None  # 0..1 while the button shows the progress of what it started
         self.setFont(font(size, bold))
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setMinimumHeight(height)
@@ -329,9 +332,19 @@ class Button(QPushButton):
         else:
             t, width = 0.0, 1.0
             bg, border, text = QColor(80, 64, 48, 150), QColor(255, 255, 255, 20), QColor(227, 216, 189, 110)
+        if self.fill is not None:
+            text = QColor("#fff6e0")
+            bg = QColor(255, 255, 255, 22)
         p.setPen(QPen(border, width))
         p.setBrush(bg)
         p.drawRoundedRect(shape, 10, 10)
+        if self.fill is not None:
+            p.save()
+            p.setClipRect(QRectF(0, 0, self.width() * max(0.0, min(1.0, self.fill)), self.height()))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(TEAL))
+            p.drawRoundedRect(shape, 10, 10)
+            p.restore()
         if self.glow > 0.05 and self.isEnabled():
             p.setPen(QPen(QColor(242, 201, 104, round(120 * self.glow)), 1.2))
             p.setBrush(Qt.BrushStyle.NoBrush)
@@ -448,6 +461,8 @@ class _Toggle(QAbstractButton):
 
     def sizeHint(self):
         box = 44 if self._switch else 22
+        if not self.text():  # a switch on its own, at the end of a row
+            return QSize(box, 28)
         return QSize(box + 10 + self.fontMetrics().horizontalAdvance(self.text()) + 4, 28)
 
     def paintEvent(self, _event):
@@ -459,11 +474,12 @@ class _Toggle(QAbstractButton):
         if self._switch:
             track = QRectF(1, y + 2, 40, 18)
             k = max(0.0, min(1.0, self._knob))
-            p.setPen(QPen(QColor(255, 255, 255, 60), 1))
-            p.setBrush(qtanim.mix(QColor("#2a1e12"), QColor(TEAL), k))
+            p.setPen(QPen(QColor(255, 255, 255, round(70 - 30 * k)), 1))
+            p.setBrush(qtanim.mix(QColor(255, 255, 255, 26), QColor(TEAL), k))
             p.drawRoundedRect(track, 9, 9)
             p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QColor("#f2c968" if hover else "#eab84c"))
+            off = QColor("#b3a288" if hover else "#8f8068")
+            p.setBrush(qtanim.mix(off, QColor("#fff6e0"), k))
             x = 3 + 20 * self._knob
             p.drawEllipse(QRectF(x, y + 4, 14, 14))
             left = 52
@@ -485,7 +501,8 @@ class _Toggle(QAbstractButton):
             left = 32
         p.setPen(QColor(PARCHMENT))
         p.setFont(self.font())
-        p.drawText(QRectF(left, 0, self.width() - left, self.height()), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, self.text())
+        shown = self.fontMetrics().elidedText(self.text(), Qt.TextElideMode.ElideRight, max(0, self.width() - left))
+        p.drawText(QRectF(left, 0, self.width() - left, self.height()), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, shown)
 
 
 def CheckBox(text="", command=None, parent=None):  # noqa: N802

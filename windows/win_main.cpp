@@ -38,6 +38,7 @@
 #include "mod_manager.h"
 #include "save_manager.h"
 #include "save_import.h"
+#include "save_cli.h"
 #include "mh4n/save_journal.h"
 #include "hid_pads.h"
 #include "hidhide.h"
@@ -56,6 +57,7 @@
 #include "swkbd_bridge.h"
 
 #include <windows.h>
+#include <shellapi.h>
 #include <io.h>
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
@@ -913,7 +915,7 @@ struct Ini {
         static const Group kGroups[] = {
             {"Game", {"game", "code", "user", "options"}},
             {"Video", {"scale", "fullscreen", "width", "height", "display", "vsync", "fps", "steady", "effects", "aspect", "widescreen", "mode",
-                       "touch_show", "popup_size", "popup_corner", "hide_help", "antialiasing", "bloom", "motion_blur", "depth_of_field", "radial_blur", "haze", "dither", "fov", "fps_counter", "pace", "gpu_thread", "shader_fallback","hd_textures", "hd_texture_max", "upscaler", "fsr_quality"}},
+                       "touch_show", "popup_size", "popup_corner", "hide_help", "antialiasing", "bloom", "motion_blur", "depth_of_field", "radial_blur", "haze", "dither", "fov", "fps_counter", "pace", "gpu_thread", "shader_fallback","hd_textures", "hd_texture_max", "gpu", "upscaler", "fsr_quality"}},
             {"Audio", {"volume"}},
             {"Controls", {"kick", "target", "skip_end", "skip_end_hold", "skip_key", "skip_pad", "map_key", "map_pad", "circle_pad_pro", "mouse_camera", "hid_pads", "hidhide_ask"}},
             {"Online", {"nick", "join_address", "host_port", "lobby", "online_touch"}},
@@ -1267,6 +1269,24 @@ int Fail(const char* what, const std::string& why) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    // MODIFIED: `--saves ...` (save_cli.h): the launcher's copies, restores and imports of the saves, done by the same code as the
+    // in-game menu's. No window, and before the log is set up: it must not rotate away the log of the last game.
+    {
+        int count = 0;
+        if (wchar_t** wide = CommandLineToArgvW(GetCommandLineW(), &count)) {
+            if (count > 1 && std::wcscmp(wide[1], L"--saves") == 0) {
+                std::vector<std::string> args;
+                for (int i = 2; i < count; ++i) args.push_back(u8p::Utf8(std::filesystem::path(wide[i])));
+                LocalFree(wide);
+                Ini settings;
+                const char* base = SDL_GetBasePath();
+                settings.Load(std::string(base ? base : "") + "Caravan4URecomp.ini");
+                if (!settings.Get("backup_dir").empty()) savemgr::g_backup_dir = std::filesystem::path(Ini::Wide(settings.Get("backup_dir")));
+                return savecli::Run(std::filesystem::path(Ini::Wide(settings.Get("user"))), args);
+            }
+            LocalFree(wide);
+        }
+    }
     // A windows-subsystem program (no console window of its own): where do the log and the messages go? Redirected by
     // whoever started it: there. Started from a terminal: to that terminal. Started by a double click: to
     // Caravan4URecomp.log beside the executable (overwritten at each start).
@@ -1660,7 +1680,16 @@ int main(int argc, char** argv) {
     if (!std::getenv("MH4N_VMA_BLOCK_MB")) _putenv_s("MH4N_VMA_BLOCK_MB", "0");
     rhi::BackendOptions backend_options;
     backend_options.surface = rhi::SurfaceFrom(vk_surface);
+    // MODIFIED: gpu = <part of the card's name> picks the graphics card (empty: the program's own choice). MH4N_VULKAN_DEVICE,
+    // a diagnostic, still counts first.
+    const std::string gpu = ini.Get("gpu");
+    if (!gpu.empty() && gpu != "auto" && std::getenv("MH4N_VULKAN_DEVICE") == nullptr) backend_options.device = gpu;
     auto backend = rhi::CreateBackend(*instance, backend_options);
+    if (!backend.ok() && !backend_options.device.empty()) {  // a card that was taken out (or cannot be used) must not stop the game
+        std::fprintf(stderr, "mh4u-win: the chosen graphics card could not be used, taking the automatic one (settings: gpu)\n");
+        backend_options.device.clear();
+        backend = rhi::CreateBackend(*instance, backend_options);
+    }
     if (!backend.ok()) {
         return Fail("CreateBackend", backend.error());
     }

@@ -21,6 +21,7 @@ class _CaptionButton(QAbstractButton):
         self.kind = kind
         self.maximized = False
         self.menu_open = False  # the gear stays lit while its menu is open
+        self.dot = False  # the gear shows a dot while there is an update to install
         self.setFixedSize(46, 32)
         self.setCursor(Qt.CursorShape.ArrowCursor)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -49,6 +50,10 @@ class _CaptionButton(QAbstractButton):
             path.closeSubpath()
             p.drawPath(path)
             p.drawEllipse(QPointF(cx, cy), 2.3, 2.3)
+            if self.dot:
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(QColor("#35c6dd"))
+                p.drawEllipse(QPointF(cx + 9, cy - 7), 3.2, 3.2)
         elif self.kind == "min":
             p.drawLine(QPointF(cx - 5, cy + 1), QPointF(cx + 5, cy + 1))
         elif self.kind == "max":

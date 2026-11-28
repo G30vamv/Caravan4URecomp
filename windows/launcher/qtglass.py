@@ -9,7 +9,7 @@ alpha, so the labels and buttons placed on a panel are transparent and need no m
 
 import os
 
-from PIL import Image, ImageChops, ImageFilter
+from PIL import Image, ImageChops, ImageEnhance, ImageFilter
 import qtanim
 from PySide6.QtCore import QObject, QPoint, QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QImage, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
@@ -62,6 +62,8 @@ def build_backdrop(width, height, boost=1.0):
 
 # level -> (tint rgba, border strength, sheen strength)
 LEVELS = {
+    "sheet": ((26, 16, 8, 92), 0.45, 0.05),   # the one pane of a page: lets the art behind it be seen
+    "header": ((26, 16, 8, 40), 0.55, 0.03),  # under the art of the header
     "panel": ((26, 16, 8, 70), 0.55, 0.07),
     "card": ((46, 30, 14, 50), 0.60, 0.10),
     "inset": ((10, 6, 3, 105), 0.35, 0.04),
@@ -87,9 +89,12 @@ def build_images(art_path, width, height):
         scale = max(width / art.width, height / art.height)
         art = art.resize((max(int(art.width * scale), width), max(int(art.height * scale), height)), Image.BICUBIC)
         left, top = (art.width - width) // 2, (art.height - height) // 4
-        art = art.crop((left, top, left + width, top + height)).filter(ImageFilter.GaussianBlur(1.2))
-        art = Image.blend(art, Image.new("RGB", art.size, NAVY), 0.34)
-        sharp = ImageChops.screen(art, glow)
+        art = art.crop((left, top, left + width, top + height))
+        quarter = art.resize((max(width // 4, 1), max(height // 4, 1)), Image.BILINEAR).filter(ImageFilter.GaussianBlur(3.5))
+        art = quarter.resize((width, height), Image.BICUBIC)
+        art = ImageEnhance.Brightness(art).enhance(0.62)
+        art = Image.blend(art, Image.new("RGB", art.size, NAVY), 0.24)
+        sharp = ImageChops.screen(art, ImageEnhance.Brightness(glow).enhance(0.55))
     else:
         sharp = glow
     # darker towards the bottom, where the footer sits
@@ -167,6 +172,12 @@ class BackdropWidget(QWidget):
             p.drawPixmap(self.rect(), self.backdrop.sharp)
         else:
             p.fillRect(self.rect(), QColor(*NAVY))
+        # a shade under the footer's text, which sits on the backdrop with no pane behind it
+        p.setOpacity(1.0)
+        shade = QLinearGradient(0, self.height() - 56, 0, self.height())
+        shade.setColorAt(0.0, QColor(10, 6, 3, 0))
+        shade.setColorAt(1.0, QColor(10, 6, 3, 170))
+        p.fillRect(0, self.height() - 56, self.width(), 56, shade)
 
 
 class GlassPanel(QFrame):
@@ -210,7 +221,8 @@ class GlassPanel(QFrame):
                 QRectF(origin.x() * k, origin.y() * k, self.width() * k, self.height() * k),
             )
         p.setOpacity(1.0)
-        p.fillRect(self.rect(), QColor(tint[0], tint[1], tint[2], min(255, int(tint[3] * (1.2 if SEE_THROUGH else 1.0)))))
+        thicker = (1.6 if self.level == "sheet" else 1.2) if SEE_THROUGH else 1.0  # (over the desktop the text needs more behind it)
+        p.fillRect(self.rect(), QColor(tint[0], tint[1], tint[2], min(255, int(tint[3] * thicker))))
 
         self.paint_extra(p)
 

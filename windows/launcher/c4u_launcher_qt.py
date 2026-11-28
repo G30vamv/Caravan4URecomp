@@ -13,10 +13,10 @@ import sys
 import threading
 import webbrowser
 
-from PySide6.QtCore import QEvent, QTimer, Qt
+from PySide6.QtCore import QEvent, QSize, QTimer, Qt
 from PySide6.QtCore import QRectF
 from PySide6.QtGui import QColor, QIcon, QLinearGradient, QPainter, QPainterPath, QPixmap
-from PySide6.QtWidgets import QApplication, QBoxLayout, QGridLayout, QHBoxLayout, QInputDialog, QSizePolicy, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QApplication, QBoxLayout, QHBoxLayout, QInputDialog, QLabel, QPushButton, QSizePolicy, QVBoxLayout, QWidget
 
 import qtanim
 import qtglass
@@ -25,10 +25,13 @@ import qtshim
 import qttitle
 import winfx
 import c4u_logic
-from c4u_form import WARNING, Columns, OptionsForm, make_card, scroll_page, set_tip, with_tip
+from c4u_binds import BindingTable
+from c4u_form import (PAD_CHOICES, RESERVED_KEYS, WARNING, Columns, InfoDot, OptionsForm, Well, heading, make_card, new_row, scroll_page,
+                      set_tip, sheet_page)
+from c4u_saves_view import SavesView
 from c4u_logic import APP_NAME, C4ULogic, get_assets_dir
 from qtglass import BackdropWidget, GlassPanel
-from qtshim import Button, Label, LogBox, OptionMenu, ProgressBar, Switch, TabView
+from qtshim import Button, Label, LogBox, ProgressBar, Segmented, Switch, TabView
 
 try:  # the two modules of the work packages LA01 / LA02
     import c4u_ini
@@ -37,6 +40,9 @@ try:  # the two modules of the work packages LA01 / LA02
 except Exception as e:  # pragma: no cover - a launcher without them cannot edit the ini
     c4u_ini = c4u_options = None
     print(f"launcher: options module missing: {e}")
+import c4u_gpu
+import c4u_report
+
 try:
     import c4u_updater
 except Exception:  # pragma: no cover
@@ -71,8 +77,7 @@ QSlider::groove:horizontal { height: 6px; background: rgba(13,8,4,200); border-r
 QSlider::sub-page:horizontal { background: #1f9db8; border-radius: 3px; }
 QSlider::handle:horizontal { background: #eab84c; width: 16px; margin: -6px 0; border-radius: 8px; }
 QSlider::handle:horizontal:hover { background: #f2c968; }
-QPlainTextEdit#log { background: rgba(10,6,3,205); color: #f0e4c0; border: 1px solid rgba(255,255,255,40);
-            border-radius: 10px; padding: 6px; selection-background-color: #1f9db8; }
+QPlainTextEdit#log { background: transparent; color: #f0e4c0; border: none; padding: 4px; selection-background-color: #1f9db8; }
 QMessageBox, QDialog { background: #26170a; }
 QMessageBox QLabel { color: #e3d8bd; }
 QMessageBox QPushButton { background: #3a2a18; color: #fff6e0; border: 1px solid rgba(255,255,255,40);
@@ -129,57 +134,31 @@ class Window(QWidget):
 
 
 class ArtPanel(GlassPanel):
-    """The header: the port's art on the left, scaled (to ART_WIDTH wide, showing the middle of it vertically), fading out into the
-    glass with no visible edge; a soft dark veil over the fading part keeps the text on top readable."""
+    """The header: the port's art across all its width (a band of it, chosen by `focus`), with a soft veil on the right, over the
+    mist of the picture, where the name goes, and another at the bottom, under the tabs."""
 
-    ART_WIDTH = 520   # px the picture takes
-    TOP_CUT = 0.12    # the share of the scaled picture's height cut at the top (the rest of the cut goes at the bottom)
-
-    def __init__(self, art_path, level="card", radius=20, parent=None):
+    def __init__(self, art_path, level="header", radius=18, parent=None):
         super().__init__(level, radius, parent)
         self._source = QPixmap(art_path) if art_path and os.path.exists(art_path) else None
         self._radius = radius
         self._cache = None
         self._cache_key = None
-        self.on_resize = None
+        self.focus = 245  # the row of the picture that sits in the middle of the band
 
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        if self.on_resize:
-            self.on_resize()
-
-    def art_width(self, height=None):
-        return self.ART_WIDTH if self._source is not None and not self._source.isNull() else 0
-
-    def _scaled(self):
+    def _band(self):
         dpr = self.devicePixelRatioF()
-        key = (self.height(), dpr)
+        key = (self.width(), self.height(), self.focus, dpr)
         if key != self._cache_key:
-            w = int(self.ART_WIDTH * dpr)
-            h = int(self.height() * dpr)
-            pic = self._source.scaledToWidth(w, Qt.TransformationMode.SmoothTransformation)
-            top = int(pic.height() * self.TOP_CUT)
-            top = max(0, min(top, pic.height() - h))
-            out = QPixmap(w, h)
-            out.fill(Qt.GlobalColor.transparent)
-            p = QPainter(out)
-            p.drawPixmap(0, -top, pic)
-            # a dark veil that grows towards the right, where the text goes
-            veil = QLinearGradient(0, 0, w, 0)
-            veil.setColorAt(0.0, QColor(10, 6, 3, 0))
-            veil.setColorAt(0.40, QColor(10, 6, 3, 0))
-            veil.setColorAt(0.75, QColor(10, 6, 3, 120))
-            veil.setColorAt(1.0, QColor(10, 6, 3, 170))
-            p.fillRect(out.rect(), veil)
-            # then the whole thing fades out into the glass, slowly, to nothing at the right edge
-            fade = QLinearGradient(0, 0, w, 0)
-            for pos, alpha in ((0.0, 255), (0.40, 255), (0.55, 235), (0.68, 190), (0.80, 120), (0.91, 45), (1.0, 0)):
-                fade.setColorAt(pos, QColor(0, 0, 0, alpha))
-            p.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationIn)
-            p.fillRect(out.rect(), fade)
-            p.end()
-            out.setDevicePixelRatio(dpr)
-            self._cache, self._cache_key = out, key
+            width, height = max(1, self.width()), max(1, self.height())
+            source_w, source_h = self._source.width(), self._source.height()
+            scale = max(width / source_w, height / source_h)
+            cut_w, cut_h = width / scale, height / scale
+            top = max(0.0, min(self.focus - cut_h / 2, source_h - cut_h))
+            band = self._source.copy(0, int(top), int(cut_w), int(cut_h))
+            band = band.scaled(int(width * dpr), int(height * dpr), Qt.AspectRatioMode.IgnoreAspectRatio,
+                               Qt.TransformationMode.SmoothTransformation)
+            band.setDevicePixelRatio(dpr)
+            self._cache, self._cache_key = band, key
         return self._cache
 
     def paint_extra(self, p):
@@ -189,8 +168,38 @@ class ArtPanel(GlassPanel):
         clip.addRoundedRect(QRectF(self.rect()), self._radius, self._radius)
         p.save()
         p.setClipPath(clip)
-        p.drawPixmap(0, 0, self._scaled())
+        p.drawPixmap(0, 0, self._band())
+        veil = QLinearGradient(0, 0, self.width(), 0)
+        for place, alpha in ((0.0, 0), (0.45, 0), (0.70, 112), (1.0, 165)):
+            veil.setColorAt(place, QColor(10, 6, 3, alpha))
+        p.fillRect(self.rect(), veil)
+        foot = QLinearGradient(0, self.height() - 60, 0, self.height())
+        foot.setColorAt(0.0, QColor(10, 6, 3, 0))
+        foot.setColorAt(1.0, QColor(10, 6, 3, 180))
+        p.fillRect(0, self.height() - 60, self.width(), 60, foot)
         p.restore()
+
+
+class ShadowTitle(QLabel):
+    """The program's name with a dark edge under it, so that it reads over the picture. (Painted here: a shadow effect would not mix
+    with the fade of the window's opening.)"""
+
+    def __init__(self, text, parent=None):
+        super().__init__(text, parent)
+        self.setStyleSheet("background: transparent;")
+
+    def paintEvent(self, _event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+        p.setFont(self.font())
+        flags = Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+        for dx, dy, color in ((1, 2, QColor(0, 0, 0, 170)), (-1, 1, QColor(0, 0, 0, 90)), (0, 0, QColor("#f2b94b"))):
+            p.setPen(color)
+            p.drawText(QRectF(self.rect()).translated(dx, dy), flags, self.text())
+
+    def sizeHint(self):
+        hint = super().sizeHint()
+        return QSize(hint.width() + 6, hint.height() + 4)
 
 
 def has_textures_to_convert(folder):
@@ -260,6 +269,8 @@ class C4ULauncherApp(C4ULogic):
         qtanim.set_user_choice(self.config.get("animations", True))
         self.update_info = None
         self._busy_update = False
+        self._saved_labels = []
+        self._gpus_asked = False
 
         self.window = Window(self)
         self.window.setWindowTitle(f"{APP_NAME} {self.version}")
@@ -276,7 +287,7 @@ class C4ULauncherApp(C4ULogic):
         self.acrylic = bool(self.config.get("acrylic", False)) and winfx.acrylic_available()
         if self.acrylic:
             self.window.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-        self.backdrop = BackdropWidget(None, self.window, opacity=0.50 if self.acrylic else 1.0)
+        self.backdrop = BackdropWidget(os.path.join(self.assets_dir, "header.jpg"), self.window, opacity=0.62 if self.acrylic else 1.0)
         qtglass.SEE_THROUGH = self.acrylic
         outer = QVBoxLayout(self.window)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -329,12 +340,17 @@ class C4ULauncherApp(C4ULogic):
                 if kind == "call":
                     ms, fn = data
                     QTimer.singleShot(ms, fn)
+                elif kind == "then":
+                    data[0](data[1])
                 elif kind == "update_state":
                     self._set_update_status(data)
+                elif kind == "update_error":
+                    self._set_update_status(self.tr("The update failed.", "La actualización falló."), error=True, tip=data)
                 elif kind == "update_available":
                     self._show_update(data)
                 elif kind == "progress":
-                    self.progress.set(data)
+                    self.btn_update.fill = data
+                    self.btn_update.configure(text=self.tr(f"Downloading {data:.0%}", f"Descargando {data:.0%}"))
                 elif kind == "convert_progress":
                     self.convert_bar.set(data)
                 elif kind == "convert_state":
@@ -368,10 +384,10 @@ class C4ULauncherApp(C4ULogic):
         content_lay.setContentsMargins(20, 2, 20, 12)
         content_lay.setSpacing(12)
         root.addWidget(content, 1)
-        self.header = self.create_header()
-        content_lay.addWidget(self.header)
 
         self.tabview = TabView()
+        self.header = self.create_header()  # (the tabs sit inside it, over the art)
+        content_lay.addWidget(self.header)
         content_lay.addWidget(self.tabview, 1)
         builders = {
             "play": self.setup_tab_play, "graphics": self.setup_tab_graphics, "game": self.setup_tab_game,
@@ -385,10 +401,21 @@ class C4ULauncherApp(C4ULogic):
             self._tab_names[key] = name.strip()
         if self.form is not None:
             self.form.refresh_dependencies()
-        self.tabview.changed.connect(lambda name: self._set_header_compact(name != self._tab_names["play"]))
+        self.tabview.changed.connect(self._page_shown)
         self.tabview.animate = True
         self.footer = self.create_footer()
         content_lay.addWidget(self.footer)
+
+    def _page_shown(self, name):
+        self._set_header_compact(name != self._tab_names["play"])
+        if name == self._tab_names.get("saves"):
+            self.saves.refresh()
+        if name == self._tab_names.get("system"):
+            self.ask_gpus()
+
+    def background(self, work, then):
+        """Runs `work()` on another thread and `then(result)` back on the window's."""
+        threading.Thread(target=lambda: self.ui_queue.put(("then", (then, work()))), daemon=True).start()
 
     def _build_menu(self):
         self.menu = qtmenu.SettingsMenu(self.window)
@@ -399,10 +426,45 @@ class C4ULauncherApp(C4ULogic):
             gear.update()
 
         self.menu.on_hidden = closed
-        self.menu.add_action(self.tr("Check for updates now", "Buscar actualizaciones ahora"), lambda: self.check_for_updates(False))
-        self.menu.add_action(self.tr("Project page", "Página del proyecto"), lambda: webbrowser.open(REPO_URL))
-        self.menu.add_action(self.tr("Launcher settings", "Ajustes del launcher"),
-                             lambda: self.tabview.set(self._tab_names.get("system", "")))
+        self.menu.add_title("IDIOMA / LANGUAGE")
+        self.seg_language = self.menu.add_choice(
+            ["Auto", "Español", "English"],
+            {"es": "Español", "en": "English"}.get(self.config.get("ui_language", "auto"), "Auto"),
+            self.on_language_changed,
+        )
+        self.menu.add_separator()
+        self.menu.add_title(self.tr("LAUNCHER OPTIONS", "OPCIONES DEL LAUNCHER"))
+        self.sw_animations = self.menu.add_switch(
+            self.tr("💡 Animations", "💡 Animaciones"),
+            bool(self.config.get("animations", True)),
+            self.on_animations_toggled,
+            qtanim.tip_html(self.tr("Soft changes of page and buttons. They turn off by themselves if Windows has animations off.",
+                                    "Suaviza los cambios de pestaña y los botones. Se desactivan solas si Windows tiene las animaciones apagadas.")),
+        )
+        self.sw_acrylic = self.menu.add_switch(
+            self.tr("💡 Acrylic window effect", "💡 Efecto Acrylic de la ventana"),
+            bool(self.config.get("acrylic", False)),
+            self.on_acrylic_toggled,
+            qtanim.tip_html(self.tr("The desktop shows through the window. Windows 11 only. Restart the launcher to see the change.",
+                                    "El escritorio se transparenta detrás de la ventana. Solo en Windows 11. Reinicia el launcher para ver el cambio.")),
+        )
+        self.sw_auto_updates = self.menu.add_switch(
+            self.tr("💡 Check for updates on start", "💡 Buscar actualizaciones al abrir"),
+            bool(self.config.get("auto_check_updates", True)),
+            self.on_auto_updates_toggled,
+            qtanim.tip_html(self.tr("Looks for a new version when the launcher opens and tells you. It installs nothing without asking.",
+                                    "Al abrir comprueba si hay una versión nueva y te avisa. No instala nada sin preguntarte.")),
+        )
+        self.sw_minimize = self.menu.add_switch(
+            self.tr("💡 Minimize while playing", "💡 Minimizar al jugar"),
+            bool(self.config.get("minimize_on_play", True)),
+            self.on_minimize_toggled,
+            qtanim.tip_html(self.tr("The launcher goes to the taskbar when the game starts and comes back when it closes.",
+                                    "El launcher se va a la barra de tareas al abrir el juego y vuelve al cerrarlo.")),
+        )
+        self.menu.add_separator()
+        self.menu.add_action(self.tr("🔄  Check for updates now", "🔄  Buscar actualizaciones ahora"), lambda: self.check_for_updates(False))
+        self.menu.add_action(self.tr("🌐  Project page", "🌐  Página del proyecto"), lambda: webbrowser.open(REPO_URL))
         gear.clicked.connect(self.open_menu)
 
     def open_menu(self):
@@ -416,7 +478,7 @@ class C4ULauncherApp(C4ULogic):
         self.menu.popup_below(self.titlebar.btn_menu)
 
     def on_language_changed(self, value):
-        self.config["ui_language"] = value if value in ("es", "en") else "auto"
+        self.config["ui_language"] = {"Español": "es", "English": "en"}.get(value, "auto")
         self.save_config()
         qtshim.messagebox.showinfo(
             "Caravan4URecomp",
@@ -446,67 +508,67 @@ class C4ULauncherApp(C4ULogic):
         self.config["minimize_on_play"] = bool(self.sw_minimize.get())
         self.save_config()
 
-    # ---- header: whole on the Play page, a thin strip on the others (the options need the height) ---------------------------------
-    HEADER_FULL = 170
-    HEADER_COMPACT = 64
+    # ---- header: the art with the tabs over it; taller, with the subtitles, on the Play page ------------------------------------------
+    HEADER_FULL = 220
+    HEADER_SHORT = 180    # a window that is not tall enough for the whole one
+    HEADER_COMPACT = 108
+    FOCUS_FULL = 262      # rows of header.jpg in the middle of the band: the camp on Play, the sky and the ruins on the other pages
+    FOCUS_COMPACT = 175
 
     def create_header(self):
-        header = ArtPanel(os.path.join(self.assets_dir, "header.jpg"), "card", 20)
+        header = ArtPanel(os.path.join(self.assets_dir, "header.jpg"))
         header.setFixedHeight(self.HEADER_FULL)
-        lay = QHBoxLayout(header)
-        lay.setSpacing(16)
-        self._header_lay = lay
         self._header_compact = False
-        text = QVBoxLayout()
-        text.setSpacing(4)
-        text.addStretch(1)
-        self._title = Label("CARAVAN4URECOMP", "#f2b94b", 24, bold=True, family="Georgia")
-        text.addWidget(self._title)
-        self._subtitles = [Label(self.tr("Monster Hunter 4 Ultimate for Windows", "Monster Hunter 4 Ultimate para Windows"), "#e2d2a6", 11.5),
-                           Label(self.tr("Native, no emulator", "Nativo, sin emulador"), "#c7b48f", 10.5)]
-        for line in self._subtitles:
-            text.addWidget(line)
-        text.addStretch(1)
-        lay.addLayout(text, 1)
+        lay = QVBoxLayout(header)
+        lay.setContentsMargins(14, 8, 14, 8)
+        lay.setSpacing(6)
 
-        badge = GlassPanel("inset", 14)
-        blay = QBoxLayout(QBoxLayout.Direction.TopToBottom, badge)
-        blay.setSpacing(4)
-        self._badge_lay = blay
-        self._version_label = Label(self.tr(f"Version {self.version}", f"Versión {self.version}"), GOLD_TEXT, 10, bold=True)
-        self._version_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.btn_update = Button(self.tr("Check for updates", "Buscar actualizaciones"), "teal", self.on_update_button, width=200, height=30, size=10)
-        self.lbl_update_status = Label("", MUTED, 9.5)
-        self.lbl_update_status.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.lbl_update_status.setWordWrap(True)
-        self.lbl_update_status.setFixedWidth(200)
-        self.progress = ProgressBar(8)
-        self.progress.setVisible(False)
-        blay.addWidget(self._version_label)
-        blay.addWidget(self.btn_update)
-        blay.addWidget(self.lbl_update_status)
-        blay.addWidget(self.progress)
-        badge.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
-        lay.addWidget(badge, 0, Qt.AlignmentFlag.AlignVCenter)  # its own size, centred (the pane is taller than it)
-        header.on_resize = self._place_header
+        top = QHBoxLayout()
+        top.setContentsMargins(0, 0, 8, 0)
+        top.addStretch(1)
+        names = QWidget()
+        box = QBoxLayout(QBoxLayout.Direction.TopToBottom, names)
+        box.setContentsMargins(0, 0, 0, 0)
+        box.setSpacing(2)
+        self._names_lay = box
+        self._title = ShadowTitle("CARAVAN4URECOMP")
+        self._title.setFont(qtshim.font(26, True, "Georgia"))
+        box.addWidget(self._title, 0, Qt.AlignmentFlag.AlignRight)
+        self._subtitles = [Label(self.tr("Monster Hunter 4 Ultimate for Windows", "Monster Hunter 4 Ultimate para Windows"), "#f4e7c4", 11.5),
+                           Label(self.tr("Native, no emulator", "Nativo, sin emulador"), "#e3d8bd", 10.5)]
+        for line in self._subtitles:
+            box.addWidget(line, 0, Qt.AlignmentFlag.AlignRight)
+
+        # the version, what the updater is doing and, only when there is something to install, its button
+        update = QWidget()
+        row = QHBoxLayout(update)
+        row.setContentsMargins(0, 4, 0, 0)
+        row.setSpacing(10)
+        row.addStretch(1)
+        self.lbl_version = Label(f"v{self.version}", "#e3d8bd", 9.5, bold=True)
+        row.addWidget(self.lbl_version)
+        self.lbl_update_status = Label("", "#fff6e0", 9.5)
+        self.lbl_update_status.setVisible(False)
+        row.addWidget(self.lbl_update_status)
+        self.btn_update = Button("", "teal", self.on_update_button, width=200, height=28, size=9.5)
+        self.btn_update.setVisible(False)
+        row.addWidget(self.btn_update)
+        box.addWidget(update, 0, Qt.AlignmentFlag.AlignRight)
+        top.addWidget(names, 0, Qt.AlignmentFlag.AlignVCenter)
+        lay.addLayout(top, 1)
+
+        self.tabview.layout().removeWidget(self.tabview.bar)
+        lay.addWidget(self.tabview.bar, 0, Qt.AlignmentFlag.AlignHCenter)
         return header
 
-    def _place_header(self):
-        compact = self._header_compact
-        width = self.header.width() if hasattr(self, "header") else 1080
-        art = ArtPanel.ART_WIDTH if self.assets_dir else 0
-        # the text starts over the faded part of the picture, further left when the window is narrow so the title is never cut
-        left = max(190, min(art - 110 if compact else art - 150, width - (580 if compact else 640)))
-        self._header_lay.setContentsMargins(left, 6 if compact else 14, 14 if compact else 18, 6 if compact else 14)
-        self._badge_lay.setContentsMargins(12, 4 if compact else 8, 12, 4 if compact else 8)
-
-    def _set_update_status(self, text):
+    def _set_update_status(self, text, error=False, tip=""):
+        self.lbl_update_status.configure(text_color="#ff9a86" if error else "#fff6e0")
         self.lbl_update_status.setText(text)
-        # in the thin header an empty line would only widen the box
-        self.lbl_update_status.setVisible(bool(text) or not self._header_compact)
+        set_tip(tip, self.lbl_update_status)
+        self.lbl_update_status.setVisible(bool(text))
 
     def _full_header_height(self):
-        return self.HEADER_FULL if self.window.height() >= 720 else 136  # (a short window: the Play page needs the room)
+        return self.HEADER_FULL if self.window.height() >= 720 else self.HEADER_SHORT
 
     def fit_header(self):
         if hasattr(self, "_header_compact") and not self._header_compact:
@@ -516,22 +578,22 @@ class C4ULauncherApp(C4ULogic):
         if compact == self._header_compact:
             return
         self._header_compact = compact
+        self.header.focus = self.FOCUS_COMPACT if compact else self.FOCUS_FULL
         self.header.setFixedHeight(self.HEADER_COMPACT if compact else self._full_header_height())
-        self._title.setFont(qtshim.font(15 if compact else 24, True, "Georgia"))
+        self._title.setFont(qtshim.font(17 if compact else 26, True, "Georgia"))
+        self._title.updateGeometry()
         for line in self._subtitles:
             line.setVisible(not compact)
-        self._badge_lay.setDirection(QBoxLayout.Direction.LeftToRight if compact else QBoxLayout.Direction.TopToBottom)
-        self._badge_lay.setSpacing(10 if compact else 4)
-        self.progress.setFixedWidth(110 if compact else 200)
-        self._set_update_status(self.lbl_update_status.text())
-        self._place_header()
+        self._names_lay.setDirection(QBoxLayout.Direction.LeftToRight if compact else QBoxLayout.Direction.TopToBottom)
+        self._names_lay.setSpacing(16 if compact else 2)
+        self.header.update()
 
     def create_footer(self):
         footer = QWidget()
         lay = QHBoxLayout(footer)
         lay.setContentsMargins(6, 0, 6, 0)
         lay.addWidget(Label(self.tr("Modified version of 4u-native by khorne-hub • GPL-3.0 • no game files included",
-                                    "Versión modificada de 4u-native de khorne-hub • GPL-3.0 • no incluye archivos del juego"), MUTED, 9.5))
+                                    "Versión modificada de 4u-native de khorne-hub • GPL-3.0 • no incluye archivos del juego"), "#e3d8bd", 9.5))
         lay.addStretch(1)
         lay.addWidget(Label("G30vamv and the Caravan4URecomp contributors", CREAM, 9.5, bold=True))
         return footer
@@ -540,67 +602,69 @@ class C4ULauncherApp(C4ULogic):
     def setup_tab_play(self):
         page = QWidget()
         lay = QVBoxLayout(page)
-        lay.setContentsMargins(4, 4, 4, 4)
-        lay.setSpacing(12)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(10)
 
-        status = GlassPanel("card", 16)
-        sg = QGridLayout(status)
-        sg.setContentsMargins(18, 12, 18, 12)
-        sg.setHorizontalSpacing(12)
-        sg.setVerticalSpacing(6)
-        sg.addWidget(Label(self.tr("GAME:", "JUEGO:"), None, 11, bold=True), 0, 0)
+        # what sits on the backdrop with no pane has a small dark chip behind it (with Acrylic the desktop shows through)
+        chip = "background: rgba(10,6,3,150); border-radius: 11px; padding: 3px 16px;"
         self.lbl_state = Label("", GOLD_TEXT, 11, bold=True)
-        sg.addWidget(self.lbl_state, 0, 1)
-        sg.addWidget(Label(self.tr("SUMMARY:", "RESUMEN:"), None, 10.5, bold=True), 1, 0, Qt.AlignmentFlag.AlignTop)
-        self.lbl_summary = Label("", CREAM, 10.5, bold=True)
-        self.lbl_summary.setWordWrap(True)
-        sg.addWidget(self.lbl_summary, 1, 1)
-        sg.setColumnStretch(1, 1)
-        lay.addWidget(status)
+        self.lbl_state.setStyleSheet(f"color: {GOLD_TEXT}; {chip}")
+        lay.addWidget(self.lbl_state, 0, Qt.AlignmentFlag.AlignHCenter)
 
-        # shown only when the code library has to be made again (the tools of this version changed it: new hooks or tables)
-        self.card_recompile = GlassPanel("inset", 14)
-        rl = QHBoxLayout(self.card_recompile)
-        rl.setContentsMargins(16, 10, 16, 10)
-        self.lbl_recompile = Label("", CREAM, 10.5)
-        self.lbl_recompile.setWordWrap(True)
-        rl.addWidget(self.lbl_recompile, 1)
-        self.btn_recompile = Button("", "gold", self.on_recompile, height=40, size=11)
-        rl.addWidget(self.btn_recompile)
-        self.card_recompile.setVisible(False)
-        lay.addWidget(self.card_recompile)
-
-        self.btn_play = Button("", "gold", self.on_play, height=58, size=16)
+        self.btn_play = Button("", "gold", self.on_play, height=56, size=16)
         self.btn_play.setMinimumWidth(460)
         lay.addWidget(self.btn_play, 0, Qt.AlignmentFlag.AlignHCenter)
         self._glow = qtanim.Glow(self.btn_play, self._glow_allowed)
 
-        row = QHBoxLayout()
-        row.setSpacing(12)
-        actions, al = make_card(self.tr("Folders", "Carpetas"))
-        al.addWidget(Button(self.tr("Program folder", "Carpeta del programa"), "default", lambda: self.open_folder_or_tell(self.base_dir)))
-        al.addWidget(Button(self.tr("Saves folder", "Carpeta de partidas"), "default",
-                            lambda: self.open_folder_or_tell(self.save_dirs(self.store.values)[0])))
-        al.addStretch(1)
-        row.addWidget(actions, 1)
+        self.lbl_summary = QPushButton()
+        self.lbl_summary.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.lbl_summary.setFont(qtshim.font(10))
+        self.lbl_summary.setStyleSheet(f"QPushButton {{ color: {CREAM}; border: none; {chip} }}"
+                                       "QPushButton:hover { color: #fff6e0; background: rgba(60,40,18,185); }")
+        set_tip(self.tr("How the game will look. Click to change it.", "Cómo se verá el juego. Clic para cambiarlo."), self.lbl_summary)
+        self.lbl_summary.clicked.connect(lambda: self.tabview.set(self._tab_names.get("graphics", "")))
+        lay.addWidget(self.lbl_summary, 0, Qt.AlignmentFlag.AlignHCenter)
 
-        logcard = GlassPanel("card", 16)
-        ll = QVBoxLayout(logcard)
-        ll.setContentsMargins(18, 12, 18, 14)
-        ll.setSpacing(8)
-        head = QHBoxLayout()
-        head.addWidget(Label(self.tr("GAME LOG (LAST LINES)", "REGISTRO DEL JUEGO (ÚLTIMAS LÍNEAS)"), GOLD_TEXT, 10, bold=True), 1)
-        head.addWidget(Button(self.tr("Copy", "Copiar"), "default", self.on_log_copy, height=26, size=9.5))
-        head.addWidget(Button(self.tr("Open file", "Abrir archivo"), "default", self.on_log_open, height=26, size=9.5))
-        ll.addLayout(head)
-        self.txt_log = LogBox(56)
+        # shown only when the code library has to be made again (the tools of this version changed it: new hooks or tables)
+        self.card_recompile = GlassPanel("sheet", 12)
+        rl = QHBoxLayout(self.card_recompile)
+        rl.setContentsMargins(14, 8, 14, 8)
+        self.lbl_recompile = QLabel()
+        self.lbl_recompile.setWordWrap(True)
+        self.lbl_recompile.setFont(qtshim.font(10))
+        self.lbl_recompile.setStyleSheet(f"color: {CREAM}; background: transparent; border: none; border-left: 3px solid #d4922a; padding-left: 10px;")
+        rl.addWidget(self.lbl_recompile, 1)
+        self.btn_recompile = Button("", "gold", self.on_recompile, height=36, size=10.5)
+        rl.addWidget(self.btn_recompile)
+        self.card_recompile.setVisible(False)
+        lay.addWidget(self.card_recompile)
+
+        sheet = GlassPanel("sheet", 16)
+        sl = QVBoxLayout(sheet)
+        sl.setContentsMargins(14, 10, 14, 12)
+        sl.setSpacing(8)
+        sl.addWidget(heading(self.tr("Game log", "Registro del juego"), right=(
+            Button(self.tr("Copy", "Copiar"), "default", self.on_log_copy, height=26, size=9.5),
+            Button(self.tr("Open file", "Abrir archivo"), "default", self.on_log_open, height=26, size=9.5))))
+        well = Well()
+        wl = QVBoxLayout(well)
+        wl.setContentsMargins(4, 2, 4, 2)
+        self.txt_log = LogBox(44)
         # (its preferred height is not asked for: on a short window it takes what is left instead of making the page scroll)
         self.txt_log.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Ignored)
         self.txt_log.setPlaceholderText(self.tr("No log yet: it appears when you start the game.", "Todavía no hay registro: aparece al abrir el juego."))
-        ll.addWidget(self.txt_log, 1)
-        row.addWidget(logcard, 3)
-        lay.addLayout(row, 1)
-        return scroll_page(page)  # (a window too short for it scrolls: the cards are never squeezed into each other)
+        wl.addWidget(self.txt_log)
+        sl.addWidget(well, 1)
+        folders = QHBoxLayout()
+        folders.setSpacing(8)
+        folders.addWidget(Button(self.tr("Program folder", "Carpeta del programa"), "default",
+                                 lambda: self.open_folder_or_tell(self.base_dir), height=28, size=9.5))
+        folders.addWidget(Button(self.tr("Saves folder", "Carpeta de partidas"), "default",
+                                 lambda: self.open_folder_or_tell(self.save_dirs(self.store.values)[0]), height=28, size=9.5))
+        folders.addStretch(1)
+        sl.addLayout(folders)
+        lay.addWidget(sheet, 1)
+        return scroll_page(page)  # (a window too short for it scrolls: nothing is ever squeezed into anything else)
 
     def _glow_allowed(self):
         w = self.window
@@ -630,46 +694,109 @@ class C4ULauncherApp(C4ULogic):
     def _confirm(self, text):
         return qtshim.messagebox.askyesno("Caravan4URecomp", text)
 
-    def _page(self, left, right, wide=(), reset=None):
-        """A page: two columns of cards, then the wide ones, then the reset button of `reset` and what saving means."""
+    def _bottom_bar(self, reset):
+        """The bar under every page: its "restore" and what saving means, which says so each time something is saved."""
+        bar = QWidget()
+        h = QHBoxLayout(bar)
+        h.setContentsMargins(6, 0, 8, 0)
+        h.setSpacing(8)
+        if reset is not None:
+            h.addWidget(reset)
+        h.addStretch(1)
+        label = Label(self._saved_idle(), MUTED, 9.5)
+        h.addWidget(label)
+        dot = InfoDot()
+        set_tip(self.tr("Every change is saved at once in Caravan4URecomp.ini, the same file the in-game menu (F1) uses.",
+                        "Cada cambio se guarda al instante en Caravan4URecomp.ini, el mismo archivo que usa el menú del juego (F1)."), dot, label)
+        h.addWidget(dot)
+        bar.setMinimumHeight(30)
+        self._saved_labels.append(label)
+        return bar
+
+    def _saved_idle(self):
+        return self.tr("Changes apply when you start the game", "Los cambios valen al abrir el juego")
+
+    def _flash_saved(self):
+        self._saved_at = getattr(self, "_saved_at", 0) + 1
+        stamp = self._saved_at
+        for label in self._saved_labels:
+            label.configure(text_color="#9bdcbb")
+            label.setText(self.tr("✓ Saved", "✓ Guardado"))
+
+        def back():
+            if stamp == self._saved_at:
+                for label in self._saved_labels:
+                    label.configure(text_color=MUTED)
+                    label.setText(self._saved_idle())
+
+        QTimer.singleShot(1600, back)
+
+    def _page(self, left=(), right=(), wide=(), top=(), reset=None, also=None, also_says=""):
+        """A page: one pane with what goes across (`top`), the two columns, what goes across under them (`wide`) and the bottom bar."""
         inner = QWidget()
         lay = QVBoxLayout(inner)
-        lay.setContentsMargins(4, 4, 10, 4)
-        lay.setSpacing(12)
-        lay.addWidget(Columns(left, right))
-        for card in wide:
-            lay.addWidget(card)
-        bottom = QHBoxLayout()
-        bottom.setSpacing(14)
-        if reset and self.form is not None:
-            bottom.addWidget(self.form.reset_button(reset, self._confirm))
-        note = Label(self.tr("Changes are saved at once (the same file the in-game menu, F1, uses) and apply when you start the game.",
-                             "Los cambios se guardan al instante (en el mismo archivo que usa el menú F1) y valen al abrir el juego."), MUTED, 9.5)
-        note.setWordWrap(True)
-        bottom.addWidget(note, 1)
-        lay.addLayout(bottom)
-        lay.addStretch(1)
-        return scroll_page(inner)
+        lay.setContentsMargins(0, 0, 8, 6)
+        lay.setSpacing(16)
+        for block in top:
+            lay.addWidget(block)
+        if left or right:
+            lay.addWidget(Columns(left, right))
+        for block in wide:
+            lay.addWidget(block)
+        button = self.form.reset_button(reset, self._confirm, also, also_says) if reset and self.form is not None else None
+        return sheet_page(inner, self._bottom_bar(button))
 
-    def _note_card(self, text):
-        card, lay = make_card()
-        note = Label(text, CREAM, 10)
-        note.setWordWrap(True)
-        lay.addWidget(note)
-        return card
+    # ---- graphics, with the profiles -------------------------------------------------------------------------------------------------
+    PROFILE_NAMES = {"performance": ("Performance", "Rendimiento"), "balanced": ("Balanced", "Equilibrado"),
+                     "quality": ("Quality", "Calidad"), "custom": ("Custom", "Personalizado")}
+
+    def _profile_row(self):
+        row, h = new_row()
+        label = Label(self.tr("Graphics profile", "Perfil gráfico"), CREAM, 10.5, bold=True)
+        h.addWidget(label)
+        dot = InfoDot()
+        set_tip(self.tr(
+            "Sets resolution, effects, HD textures and the GPU thread at once (never the window or the screen layout). Performance: 2x, no "
+            "HD textures or heavier effects, GPU thread. Balanced: the defaults. Quality: 4x. Starting points, not measured on every PC.",
+            "Cambia de una vez resolución, efectos, texturas HD e hilo de GPU (nunca la ventana ni la disposición). Rendimiento: 2x, sin "
+            "texturas HD ni efectos pesados, con hilo de GPU. Equilibrado: lo predeterminado. Calidad: 4x. Son puntos de partida, sin "
+            "medir en cada PC."), label, dot)
+        h.addWidget(dot)
+        h.addStretch(1)
+        self._profile_labels = {key: self.tr(*names) for key, names in self.PROFILE_NAMES.items()}
+        self.seg_profile = Segmented(list(self._profile_labels.values()), self.on_profile, size=10)
+        self.seg_profile.setMinimumWidth(470)
+        h.addWidget(self.seg_profile)
+        return row
+
+    def _show_profile(self):
+        self.seg_profile.set(self._profile_labels[c4u_options.profile_of(self.store.get)])
+
+    def on_profile(self, label):
+        key = next((k for k, v in self._profile_labels.items() if v == label), "custom")
+        current = c4u_options.profile_of(self.store.get)
+        if key != "custom" and key != current:
+            if current != "custom" or self._confirm(self.tr(
+                    "Your own graphics settings are replaced by the profile's. Go on?",
+                    "Tus ajustes gráficos propios se cambian por los del perfil. ¿Seguir?")):
+                self.form.apply(c4u_options.PROFILES[key])
+        self._show_profile()
 
     def setup_tab_graphics(self):
         left = self._cards("graphics", "Window", "3DS screens")
-        right, wide = [], []
+        right, wide, top = [], [], []
+        self.seg_profile = None
         # HD textures: the folder and the converter live with the options that use them
         if self.form is not None:
+            top.append(self._profile_row())
             quality, lay = self.form.section_card("graphics", "Quality")
         else:
             quality, lay = make_card(self.tr("Quality", "Calidad"))
         buttons = QHBoxLayout()
+        buttons.setContentsMargins(6, 4, 6, 0)
         buttons.setSpacing(8)
-        buttons.addWidget(Button(self.tr("HD textures folder", "Carpeta de texturas"), "default", self.open_textures, height=32, size=10))
-        convert = Button(self.tr("Convert HD textures", "Convertir texturas HD"), "default", self.on_convert_textures, height=32, size=10)
+        buttons.addWidget(Button(self.tr("HD textures folder", "Carpeta de texturas"), "default", self.open_textures, height=30, size=9.5))
+        convert = Button(self.tr("Convert HD textures", "Convertir texturas HD"), "default", self.on_convert_textures, height=30, size=9.5)
         set_tip(self.tr("Makes one file out of the PNG pack: it loads faster and takes less video memory. Your PNG files are not touched.",
                         "Une el pack de PNG en un solo archivo: carga más rápido y usa menos memoria de vídeo. Tus PNG no se tocan."), convert)
         buttons.addWidget(convert)
@@ -685,41 +812,45 @@ class C4ULauncherApp(C4ULogic):
         right.append(quality)
         right += self._cards("graphics", "Performance")
         if self.form is not None:
-            wide.append(self.form.grid_card("graphics", "Effects", 3)[0])
-        return self._page(left, right, wide, reset="graphics")
+            wide.append(self.form.grid_card("graphics", "Effects", 2)[0])
+        return self._page(left, right, wide, top, reset="graphics")
 
     def setup_tab_game(self):
         return self._page(self._cards("game", "HUD"), self._cards("game", "Hunt information", "Comforts"), reset="game")
 
+    # ---- controls, with the mapping of the 3DS's buttons --------------------------------------------------------------------------------
     def setup_tab_controls(self):
-        mapping = self._note_card(self.tr("To change which key or button is each 3DS button, open the in-game menu: F1 → Controls.",
-                                          "Para cambiar qué tecla o botón es cada botón de la 3DS, usa el menú del juego: F1 → Controles."))
+        wide = []
+        self.binds = None
+        if self.form is not None:
+            defaults = Button(self.tr("Default mapping", "Mapeo por defecto"), "default", self.on_reset_binds, height=26, size=9.5)
+            block, lay = make_card(self.tr("3DS buttons", "Botones de la 3DS"), self.tr(
+                "The key and the controller button of each 3DS button (the same as F1 → Controls). In grey: the program's own. A key you "
+                "choose replaces all of them. The sticks are W A S D and O L K ;.",
+                "La tecla y el botón del mando de cada botón de la 3DS (lo mismo que F1 → Controles). En gris: la del programa. Una tecla "
+                "que elijas las sustituye todas. Los sticks son W A S D y O L K ;."), right=(defaults,))
+            self.binds = BindingTable(self.store, PAD_CHOICES, self.tr, RESERVED_KEYS, self._option_changed)
+            self.binds.layout().setContentsMargins(6, 0, 6, 0)
+            lay.addWidget(self.binds)
+            wide.append(block)
         return self._page(self._cards("controls", "Input devices", "Shortcuts"),
-                          self._cards("controls", "Extra buttons", "End of quest") + [mapping], reset="controls")
+                          self._cards("controls", "Extra buttons", "End of quest"), wide, reset="controls",
+                          also=lambda: self.binds.reset(),
+                          also_says=self.tr("The 3DS button mapping goes back to the program's own too.",
+                                            "El mapeo de botones de la 3DS también vuelve al del programa."))
+
+    def on_reset_binds(self):
+        if self._confirm(self.tr("Put every 3DS button back to the program's own key and controller button?",
+                                 "¿Volver todos los botones de la 3DS a la tecla y el botón del programa?")):
+            self.binds.reset()
 
     def setup_tab_online(self):
         return self._page(self._cards("online", "Profile and hosting"), self._cards("online", "Connection", "Advanced"), reset="online")
 
     # ---- page: saves -------------------------------------------------------------------------------------------------------
     def setup_tab_saves(self):
-        card, cl = make_card(self.tr("Your saves", "Tus partidas"))
-        self.lbl_backups = Label("", CREAM, 10.5)
-        self.lbl_backups.setWordWrap(True)
-        cl.addWidget(self.lbl_backups)
-        cl.addWidget(Label(self.tr("Open a folder:", "Abrir una carpeta:"), MUTED, 9.5))
-        btns = QHBoxLayout()
-        btns.setSpacing(8)
-        btns.addWidget(Button(self.tr("Saves", "Partidas"), "default", lambda: self.open_folder_or_tell(self.save_dirs(self.store.values)[0]), size=10))
-        btns.addWidget(Button(self.tr("Cards and quests", "Tarjetas y misiones"), "default",
-                              lambda: self.open_folder_or_tell(self.save_dirs(self.store.values)[1]), size=10))
-        btns.addWidget(Button(self.tr("Backups", "Copias"), "default", self.on_open_backups, size=10))
-        btns.addStretch(1)
-        cl.addLayout(btns)
-        later = Label(self.tr("To back up now, restore, delete or import saves, use the in-game menu for now: F1 → Saves.",
-                              "Para copiar ahora, restaurar, borrar o importar partidas, usa por ahora el menú del juego: F1 → Partidas."), MUTED, 9.5)
-        later.setWordWrap(True)
-        cl.addWidget(later)
-        return self._page([card], self._cards("saves", "Backups"))
+        self.saves = SavesView(self)
+        return self._page([self.saves.mine], self._cards("saves", "Backups"), [self.saves.found, self.saves.copies])
 
     def on_open_backups(self):
         self.open_folder_or_tell(self.backups_dir(self.store.values),
@@ -728,91 +859,122 @@ class C4ULauncherApp(C4ULogic):
 
     # ---- page: mods --------------------------------------------------------------------------------------------------------
     def setup_tab_mods(self):
-        top, tl = make_card()
-        title = Label(self.tr("INSTALLED MODS", "MODS INSTALADOS"), GOLD_TEXT, 10, bold=True)
-        tl.addWidget(with_tip(title, self.tr(
+        top, tl = make_card(self.tr("Installed mods", "Mods instalados"), self.tr(
             "A mod is a folder or a .zip with romfs/, romfs_ext/ or exefs/. They load in the order shown (the last one wins) and apply the "
             "next time the game starts. A mod that changes the game's code is installed turned off.",
             "Un mod es una carpeta o un .zip con romfs/, romfs_ext/ o exefs/. Se cargan en el orden de la lista (gana el último) y se aplican "
-            "al abrir el juego. Uno que cambie el código del juego se instala apagado.")))
+            "al abrir el juego. Uno que cambie el código del juego se instala apagado."))
         row = QHBoxLayout()
+        row.setContentsMargins(6, 0, 6, 4)
         row.setSpacing(8)
-        row.addWidget(Button(self.tr("Add a .zip", "Añadir .zip"), "gold", self.on_mod_add_zip, height=32, size=10))
-        row.addWidget(Button(self.tr("Add a folder", "Añadir carpeta"), "default", self.on_mod_add_folder, height=32, size=10))
-        row.addWidget(Button(self.tr("Mods folder", "Carpeta de mods"), "default", self.on_mods_open, height=32, size=10))
+        row.addWidget(Button(self.tr("Add a .zip", "Añadir .zip"), "gold", self.on_mod_add_zip, height=30, size=10))
+        row.addWidget(Button(self.tr("Add a folder", "Añadir carpeta"), "default", self.on_mod_add_folder, height=30, size=10))
+        row.addWidget(Button(self.tr("Mods folder", "Carpeta de mods"), "default", self.on_mods_open, height=30, size=10))
         row.addStretch(1)
         tl.addLayout(row)
         self.lbl_mods_msg = Label("", GOLD_TEXT, 10)
         self.lbl_mods_msg.setWordWrap(True)
+        self.lbl_mods_msg.setContentsMargins(6, 0, 6, 0)
         self.lbl_mods_msg.setVisible(False)
         tl.addWidget(self.lbl_mods_msg)
-        self.mods_lay = QVBoxLayout()
-        self.mods_lay.setSpacing(8)
-        tl.addLayout(self.mods_lay)
+        well = Well()
+        self.mods_lay = QVBoxLayout(well)
+        self.mods_lay.setContentsMargins(10, 8, 8, 8)
+        self.mods_lay.setSpacing(6)
+        tl.addWidget(well)
         self.refresh_mods()
 
         cheats = []
         if self.form is not None:
             card, cl = self.form.section_card("mods", "Cheats")
-            warning = Label(self.tr("Cheats change the game's memory: they can break an online hunt or a save. Use them at your own risk.",
-                                    "Los trucos cambian la memoria del juego: pueden romper una caza en línea o una partida guardada. "
-                                    "Úsalos bajo tu propio riesgo."), WARNING, 10, bold=True)
+            warning = QLabel(self.tr("⚠ Cheats change the game's memory: they can break an online hunt or a save. Use them at your own risk.",
+                                     "⚠ Los trucos cambian la memoria del juego: pueden romper una caza en línea o una partida guardada. "
+                                     "Úsalos bajo tu propio riesgo."))
             warning.setWordWrap(True)
-            cl.insertWidget(1, warning)
+            warning.setFont(qtshim.font(10, True))
+            warning.setStyleSheet(f"color: {WARNING}; background: transparent; border: none; border-left: 3px solid #d4922a; padding: 1px 0 1px 10px;")
+            cl.insertWidget(2, warning)
+            cl.addSpacing(6)
             cl.addWidget(Button(self.tr("Turn all cheats off", "Apagar todos los trucos"), "default",
-                                lambda: self.form.reset_tab("mods"), height=32, size=10), 0, Qt.AlignmentFlag.AlignLeft)
+                                lambda: self.form.reset_tab("mods"), height=30, size=10), 0, Qt.AlignmentFlag.AlignLeft)
             cheats.append(card)
         return self._page([top], cheats)
 
     # ---- page: system ------------------------------------------------------------------------------------------------------
     def setup_tab_system(self):
-        left = self._cards("system", "Game audio")
-        if self.form is not None:
-            language, ll = self.form.section_card("system", "Language")
-        else:
-            language, ll = make_card(self.tr("Language", "Idioma"))
-        row = QHBoxLayout()
-        label = Label(self.tr("Launcher language", "Idioma del launcher"), CREAM, 10.5)
-        row.addWidget(label, 1)
-        self.cmb_language = OptionMenu([])
-        self.cmb_language.clear()
-        for value, text in (("auto", "Auto"), ("es", "Español"), ("en", "English")):
-            self.cmb_language.addItem(text, value)
-        self.cmb_language.set(self.config.get("ui_language", "auto"))
-        self.cmb_language.setFixedWidth(210)
-        self.cmb_language.currentIndexChanged.connect(lambda _i: self.on_language_changed(self.cmb_language.get()))
-        row.addWidget(self.cmb_language)
-        ll.addLayout(row)
-        left.append(language)
-        left += self._cards("system", "Integration")
-
-        launcher, al = make_card("Launcher")
-        for attr, key, default, handler, en, es, tip_en, tip_es in (
-            ("sw_animations", "animations", True, self.on_animations_toggled, "Animations", "Animaciones",
-             "Soft changes of page and buttons. Off by itself if Windows has animations off.",
-             "Suaviza pestañas y botones. Se apagan solas si Windows tiene las animaciones apagadas."),
-            ("sw_acrylic", "acrylic", False, self.on_acrylic_toggled, "Acrylic window effect", "Efecto Acrylic",
-             "The desktop shows through the window. Windows 11 only. Restart the launcher.",
-             "El escritorio se transparenta. Solo Windows 11. Reinicia el launcher."),
-            ("sw_auto_updates", "auto_check_updates", True, self.on_auto_updates_toggled, "Check for updates on start",
-             "Buscar actualizaciones al abrir", "Tells you about a new version. It installs nothing without asking.",
-             "Te avisa si hay versión nueva. No instala nada sin preguntar."),
-            ("sw_minimize", "minimize_on_play", True, self.on_minimize_toggled, "Minimize while playing", "Minimizar al jugar",
-             "Goes to the taskbar when the game starts and comes back when it closes.",
-             "Se va a la barra de tareas al abrir el juego y vuelve al cerrarlo."),
-        ):
-            switch = Switch(self.tr(en, es), handler)
-            if bool(self.config.get(key, default)):
-                switch.select()
-            setattr(self, attr, switch)
-            al.addWidget(with_tip(switch, self.tr(tip_en, tip_es)))
+        left = self._cards("system", "Game audio", "Language", "Integration")
+        right = self._cards("system", "Graphics card")
 
         care, ml = make_card(self.tr("Maintenance", "Mantenimiento"))
-        self.btn_setup = Button("", "default", self.on_setup)
-        ml.addWidget(self.btn_setup)
-        ml.addWidget(Button(self.tr("Open the program folder", "Abrir la carpeta del programa"), "default",
-                            lambda: self.open_folder_or_tell(self.base_dir)))
-        return self._page(left, [launcher, care], reset="system")
+        self.btn_setup = Button("", "default", self.on_setup, height=32, size=10)
+        holder = QHBoxLayout()
+        holder.setContentsMargins(6, 0, 6, 0)
+        holder.addWidget(self.btn_setup)
+        ml.addLayout(holder)
+        right.append(care)
+
+        report, rl = make_card(self.tr("Diagnostics", "Diagnóstico"))
+        row, h = new_row()
+        label = Label(self.tr("Report to ask for help", "Informe para pedir ayuda"), CREAM, 10.5)
+        h.addWidget(label)
+        dot = InfoDot()
+        set_tip(self.tr(
+            "A .zip with the logs, the settings and what your PC is. No saves or game files. Names, folders, nicknames, IP addresses "
+            "and passwords are taken out; look through it before you share it. Nothing is sent.",
+            "Un .zip con los registros, los ajustes y cómo es tu PC. Sin partidas ni archivos del juego. Quita nombres, carpetas, apodos, "
+            "IP y contraseñas; revísalo antes de compartirlo. No se envía nada."), label, dot)
+        h.addWidget(dot)
+        h.addStretch(1)
+        self.btn_report = Button(self.tr("Create report", "Crear informe"), "gold", self.on_report, height=30, size=10)
+        h.addWidget(self.btn_report)
+        rl.addWidget(row)
+        self.lbl_report = Label("", GOLD_TEXT, 10)
+        self.lbl_report.setWordWrap(True)
+        self.lbl_report.setContentsMargins(6, 0, 6, 0)
+        self.lbl_report.setVisible(False)
+        rl.addWidget(self.lbl_report)
+        self.btn_report_show = Button(self.tr("Show in its folder", "Mostrar en la carpeta"), "default",
+                                      lambda: self.open_folder_or_tell(os.path.join(self.base_dir, "diagnostics")), height=28, size=9.5)
+        self.btn_report_show.setVisible(False)
+        rl.addWidget(self.btn_report_show, 0, Qt.AlignmentFlag.AlignRight)
+        right.append(report)
+        return self._page(left, right, reset="system")
+
+    def ask_gpus(self):
+        """The PC's graphics cards, asked the first time the System page is shown."""
+        if self._gpus_asked or self.form is None:
+            return
+        self._gpus_asked = True
+        self.background(c4u_gpu.list_gpus, self.form.set_gpus)
+
+    def on_report(self):
+        self.btn_report.configure(state="disabled")
+        self.lbl_report.setText(self.tr("Making the report...", "Creando el informe..."))
+        self.lbl_report.setVisible(True)
+        self.btn_report_show.setVisible(False)
+        values = dict(self.store.values)
+        user = self.user_dir(values)
+        primary = self.qapp.primaryScreen()
+        screens = [f"{s.geometry().width()}x{s.geometry().height()} at {s.devicePixelRatio():.0%}, {s.refreshRate():.0f} Hz"
+                   + (" (main)" if s is primary or s.name() == primary.name() else "") for s in self.qapp.screens()]
+
+        def work():
+            try:
+                extra = [f"code library: {self.library_status()}"]
+                return c4u_report.build(self.base_dir, user, values, self.version, c4u_gpu.list_gpus(), screens, extra), ""
+            except Exception as e:
+                return "", str(e)
+
+        def done(result):
+            path, error = result
+            self.btn_report.configure(state="normal")
+            if path:
+                self.lbl_report.setText(self.tr(f"Made: {os.path.basename(path)}", f"Creado: {os.path.basename(path)}"))
+                self.btn_report_show.setVisible(True)
+            else:
+                self.lbl_report.setText(self.tr(f"It could not be made: {error}", f"No se pudo crear: {error}"))
+
+        self.background(work, done)
 
     def refresh_mods(self):
         while self.mods_lay.count():
@@ -825,7 +987,9 @@ class C4ULauncherApp(C4ULogic):
         user = self.user_dir(self.store.values)
         mods = c4u_mods.list_mods(user)
         if not mods:
-            self.mods_lay.addWidget(Label(self.tr("No mods yet. Add a .zip or a folder.", "Aún no hay mods. Añade un .zip o una carpeta."), MUTED, 10.5))
+            empty = Label(self.tr("No mods yet. Add a .zip or a folder.", "Aún no hay mods. Añade un .zip o una carpeta."), MUTED, 10.5)
+            empty.setWordWrap(True)
+            self.mods_lay.addWidget(empty)
             return
         self.mods_lay.addWidget(Label(self.tr("Load order: the last one wins.", "Orden de carga: gana el último."), MUTED, 9.5))
         for m in mods:
@@ -833,7 +997,7 @@ class C4ULauncherApp(C4ULogic):
             row = QWidget()
             h = QHBoxLayout(row)
             h.setContentsMargins(0, 0, 0, 0)
-            h.setSpacing(8)
+            h.setSpacing(6)
             sw = Switch(name, lambda n=name: self.on_mod_toggle(n))
             if m["on"]:
                 sw.select()
@@ -849,9 +1013,15 @@ class C4ULauncherApp(C4ULogic):
                 tags.append(self.tr("code (not usable)", "código (no usable)"))
             if tags:
                 h.addWidget(Label("  ".join(tags), MUTED, 9.5))
-            h.addWidget(Button("▲", "default", lambda n=name: self.on_mod_move(n, -1), width=34, height=28, size=10))
-            h.addWidget(Button("▼", "default", lambda n=name: self.on_mod_move(n, 1), width=34, height=28, size=10))
-            h.addWidget(Button(self.tr("Remove", "Quitar"), "danger", lambda n=name: self.on_mod_remove(n), width=70, height=28, size=10))
+            for text, kind, command, tip in (
+                ("▲", "default", lambda n=name: self.on_mod_move(n, -1), self.tr("Load earlier", "Cargar antes")),
+                ("▼", "default", lambda n=name: self.on_mod_move(n, 1), self.tr("Load later", "Cargar después")),
+                ("✕", "quiet_danger", lambda n=name: self.on_mod_remove(n), self.tr("Remove", "Quitar")),
+            ):
+                button = Button(text, kind, command, height=28, size=9.5)
+                button.setFixedWidth(30)
+                button.setToolTip(tip)
+                h.addWidget(button)
             self.mods_lay.addWidget(row)
 
     def _clear_layout(self, layout):
@@ -923,8 +1093,7 @@ class C4ULauncherApp(C4ULogic):
     # ---- status ------------------------------------------------------------------------------------------------------------
     def refresh_status(self):
         self.store.reload()
-        if self.form is not None:
-            self.form.reload_all()
+        self._reload_controls()
         state = self.game_state(self.store.values)
         running = self.is_running()
         texts = {
@@ -941,8 +1110,11 @@ class C4ULauncherApp(C4ULogic):
         self.btn_setup.configure(text=self.tr("Prepare the game again (choose files)", "Preparar el juego de nuevo (elegir archivos)"),
                                  state="normal" if state != "missing" else "disabled")
         self._refresh_recompile_card(state, running)
-        self.lbl_summary.setText(self.summary())
-        self.refresh_saves_label()
+        self._show_summary()
+        if hasattr(self, "saves"):
+            self.saves.mark_stale()
+            if self.tabview.current() == self._tab_names.get("saves"):
+                self.saves.refresh()
         self.refresh_log()
 
     def summary(self):
@@ -961,20 +1133,6 @@ class C4ULauncherApp(C4ULogic):
         ]
         return "  •  ".join(parts)
 
-    def refresh_saves_label(self):
-        if not hasattr(self, "lbl_backups"):
-            return
-        backups = self.saves_backups(self.store.values)
-        if backups:
-            import time
-
-            newest = time.strftime("%Y-%m-%d %H:%M", time.localtime(backups[0][1]))
-            self.lbl_backups.setText(self.tr(f"Backups: {len(backups)}. The newest: {backups[0][0]} ({newest}).",
-                                             f"Copias de seguridad: {len(backups)}. La más reciente: {backups[0][0]} ({newest})."))
-        else:
-            self.lbl_backups.setText(self.tr("No backups yet: the game makes one when you start it, if there are saves.",
-                                             "Aún no hay copias: el juego hace una al abrirlo, si hay partidas."))
-
     def refresh_log(self):
         if not hasattr(self, "txt_log"):
             return
@@ -985,8 +1143,22 @@ class C4ULauncherApp(C4ULogic):
             sb = self.txt_log.verticalScrollBar()
             sb.setValue(sb.maximum())
 
+    def _show_summary(self):
+        self.lbl_summary.setText(self.summary() + "  ›")
+        if getattr(self, "seg_profile", None) is not None:
+            self._show_profile()
+
+    def _reload_controls(self):
+        if self.form is not None:
+            self.form.reload_all()
+        if getattr(self, "binds", None) is not None:
+            self.binds.reload()
+
     def _option_changed(self, key):
-        self.lbl_summary.setText(self.summary())
+        self._show_summary()
+        if getattr(self, "binds", None) is not None:
+            self.binds.refresh_warning()
+        self._flash_saved()
 
     @staticmethod
     def _recover_update():
@@ -1017,16 +1189,17 @@ class C4ULauncherApp(C4ULogic):
         if getattr(self, "form", None) is None or not hasattr(self, "lbl_summary"):
             return
         if self.store.reload():
-            self.form.reload_all()
-            self.lbl_summary.setText(self.summary())
+            self._reload_controls()
+            self._show_summary()
+        if hasattr(self, "saves") and self.tabview.current() == self._tab_names.get("saves"):
+            self.saves.refresh()
 
     def _settings_not_saved(self, error):
         def show():
             qtshim.messagebox.showerror("Caravan4URecomp", self.tr(
                 f"The change could not be saved in Caravan4URecomp.ini: {error}",
                 f"No se pudo guardar el cambio en Caravan4URecomp.ini: {error}"))
-            if self.form is not None:
-                self.form.reload_all()  # the controls show what the file really says
+            self._reload_controls()  # the controls show what the file really says
         QTimer.singleShot(0, show)
 
     # ---- actions -----------------------------------------------------------------------------------------------------------
@@ -1240,8 +1413,11 @@ class C4ULauncherApp(C4ULogic):
             except Exception as e:
                 text = getattr(e, "message_es" if self.language() == "es" else "message_en", None) or str(e)
                 if "404" in str(e) or "404" in text:  # no release with a manifest yet: nothing to update to
-                    text = self.tr("No updates published yet.", "Aún no hay actualizaciones publicadas.")
-                self.ui_queue.put(("update_state", "" if silent else text))
+                    self.ui_queue.put(("update_state", "" if silent else self.tr("No updates published yet.", "Aún no hay actualizaciones publicadas.")))
+                elif silent:
+                    self.ui_queue.put(("update_state", ""))
+                else:
+                    self.ui_queue.put(("update_error", text))
                 self.after(0, lambda: self.btn_update.configure(state="normal"))
             finally:
                 self._busy_update = False
@@ -1249,16 +1425,28 @@ class C4ULauncherApp(C4ULogic):
         threading.Thread(target=work, daemon=True).start()
 
     def _show_update(self, info):
+        self.btn_update.fill = None
         self.btn_update.configure(state="normal")
-        if info is None:
-            self.update_info = None
-            self.btn_update.configure(text=self.tr("Check for updates", "Buscar actualizaciones"))
-            self._set_update_status(self.tr("You have the latest version.", "Tienes la última versión."))
-            return
         self.update_info = info
+        self.titlebar.btn_menu.dot = info is not None
+        self.titlebar.btn_menu.update()
+        if info is None:
+            self.btn_update.setVisible(False)
+            text = self.tr("Up to date ✓", "Al día ✓")
+            self._set_update_status(text)
+            QTimer.singleShot(4000, lambda: self.lbl_update_status.text() == text and self._set_update_status(""))
+            return
         size = getattr(info, "total_bytes", 0) / 1048576
-        self.btn_update.configure(text=self.tr(f"Update to {info.version}", f"Actualizar a {info.version}"))
-        self._set_update_status(self.tr(f"New version {info.version} ({size:.0f} MB to download).", f"Versión nueva {info.version} ({size:.0f} MB por bajar)."))
+        self.btn_update.configure(text=self.tr(f"Update to {info.version} · {size:.0f} MB", f"Actualizar a {info.version} · {size:.0f} MB"))
+        notes = (getattr(info, "notes_es", "") if self.language() == "es" else getattr(info, "notes_en", "")) or ""
+        set_tip(notes, self.btn_update)
+        self.btn_update.setVisible(True)
+        self._set_update_status("")
+
+    def _show_update_again(self, info):
+        """After a failed download: the button offers it again, with the error still in sight."""
+        self.btn_update.fill = None
+        self.btn_update.configure(state="normal", text=self.tr(f"Update to {info.version}", f"Actualizar a {info.version}"))
 
     def install_update(self):
         info = self.update_info
@@ -1274,8 +1462,9 @@ class C4ULauncherApp(C4ULogic):
             return
         self._busy_update = True
         self.btn_update.configure(state="disabled")
-        self.progress.setVisible(True)
-        self.ui_queue.put(("update_state", self.tr("Downloading...", "Descargando...")))
+        self.btn_update.fill = 0.0
+        self.btn_update.configure(text=self.tr("Downloading...", "Descargando..."))
+        self._set_update_status("")
 
         def work():
             try:
@@ -1286,8 +1475,8 @@ class C4ULauncherApp(C4ULogic):
             except Exception as e:
                 msg = getattr(e, "message_es" if self.language() == "es" else "message_en", None) or str(e)
                 self.ui_queue.put(("error", ("Caravan4URecomp", msg)))
-                self.ui_queue.put(("update_state", ""))
-                self.after(0, lambda: (self.btn_update.configure(state="normal"), self.progress.setVisible(False)))
+                self.ui_queue.put(("update_error", msg))
+                self.ui_queue.put(("call", (0, lambda: self._show_update_again(info))))
             finally:
                 self._busy_update = False
 
@@ -1304,7 +1493,7 @@ def main():
     app = C4ULauncherApp(qapp)
     qtanim.fade_window_in(app.window)
     app.show()
-    QTimer.singleShot(0, lambda: qtanim.intro([app.header, app.tabview.bar, app.tabview.stack, app.footer]))
+    QTimer.singleShot(0, lambda: qtanim.intro([app.header, app.tabview.stack, app.footer]))
     return qapp.exec()
 
 
