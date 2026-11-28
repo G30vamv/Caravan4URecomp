@@ -147,7 +147,7 @@ std::atomic<int> g_aspect{0};
 inline const char* GameOptionDefault(const std::string& key) {
     static const std::pair<const char*, const char*> kTable[] = {
         {"qol_hold_gather", "off"}, {"qol_flex_cancel", "off"}, {"qol_sharpen_cancel", "off"}, {"qol_rewards_no_limit", "off"},
-        {"rewards_send_all", "off"}, {"invincible", "off"}, {"inf_items", "off"}, {"damage_mult", "1"}, {"hide_help", "off"},
+        {"rewards_send_all", "off"}, {"key_quests", "off"}, {"invincible", "off"}, {"inf_items", "off"}, {"inf_sharpness", "off"}, {"trace_hits", "off"}, {"damage_mult", "1"}, {"hide_help", "off"},
         {"antialiasing", "on"}, {"bloom", "on"}, {"motion_blur", "on"}, {"depth_of_field", "on"}, {"radial_blur", "on"},
         {"haze", "on"}, {"dither", "on"}, {"fov", "1.0"}, {"kick", "off"}, {"target", "off"},
         {"skip_end", "ZL+ZR"}, {"skip_end_hold", "1.0"}, {"hud_scale", "100"}, {"hud_parts", "off"}, {"hud_scale_clock", "100"}, {"hud_scale_bars", "100"}, {"hud_scale_sharpness", "100"},
@@ -158,8 +158,8 @@ inline const char* GameOptionDefault(const std::string& key) {
     return nullptr;
 }
 inline std::vector<std::string> GameOptionKeys() {
-    return {"qol_hold_gather", "qol_flex_cancel", "qol_sharpen_cancel", "qol_rewards_no_limit", "rewards_send_all", "invincible",
-            "inf_items", "damage_mult", "hide_help", "antialiasing", "bloom", "motion_blur", "depth_of_field", "radial_blur", "haze", "dither", "fov",
+    return {"qol_hold_gather", "qol_flex_cancel", "qol_sharpen_cancel", "qol_rewards_no_limit", "rewards_send_all", "key_quests", "invincible",
+            "inf_items", "inf_sharpness", "trace_hits", "damage_mult", "hide_help", "antialiasing", "bloom", "motion_blur", "depth_of_field", "radial_blur", "haze", "dither", "fov",
             "kick", "target", "skip_end", "skip_end_hold", "hud_scale", "hud_parts", "hud_scale_clock", "hud_scale_bars", "hud_scale_sharpness", "hud_scale_party", "hud_scale_map",
             "hud_scale_target", "hud_scale_items"};
 }
@@ -919,7 +919,7 @@ struct Ini {
             {"Audio", {"volume"}},
             {"Controls", {"kick", "target", "skip_end", "skip_end_hold", "skip_key", "skip_pad", "map_key", "map_pad", "circle_pad_pro", "mouse_camera", "hid_pads", "hidhide_ask"}},
             {"Online", {"nick", "join_address", "host_port", "lobby", "online_touch"}},
-            {"Mods", {"monster_hp", "qol_hold_gather", "qol_flex_cancel", "qol_sharpen_cancel", "qol_rewards_no_limit", "rewards_send_all", "invincible", "inf_items", "damage_mult", "damage_meter", "monster_hp_size", "monster_hp_pos", "monster_hp_percent", "hud_scale", "hud_parts", "hud_scale_clock", "hud_scale_bars", "hud_scale_sharpness", "hud_scale_party", "hud_scale_map", "hud_scale_target", "hud_scale_items"}},
+            {"Mods", {"monster_hp", "qol_hold_gather", "qol_flex_cancel", "qol_sharpen_cancel", "qol_rewards_no_limit", "rewards_send_all", "key_quests", "invincible", "inf_items", "inf_sharpness", "trace_hits", "damage_mult", "damage_meter", "monster_hp_size", "monster_hp_pos", "monster_hp_percent", "hud_scale", "hud_parts", "hud_scale_clock", "hud_scale_bars", "hud_scale_sharpness", "hud_scale_party", "hud_scale_map", "hud_scale_target", "hud_scale_items"}},
             {"Other", {"language", "discord_presence", "auto_backup", "trace_panels"}},
         };
         std::vector<std::string> out;

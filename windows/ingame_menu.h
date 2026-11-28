@@ -965,6 +965,7 @@ private:
             {"qol_sharpen_cancel", "B while sharpening rolls out of it, as in later Monster Hunter games."},
             {"qol_rewards_no_limit", "The rewards screen after a quest no longer counts down: take your time choosing."},
             {"rewards_send_all", "Choosing Send to Item Box on the rewards screen sends every reward that fits at once."},
+            {"key_quests", "The quest boards mark each star's key quests with a diamond: empty and red while to be done, filled and green once cleared."},
             {"antialiasing", "The game's own anti-aliasing, which smooths the edges. Off saves its pass; at a high internal resolution the edges stay fine."},
             {"bloom", "The glow over the bright parts of the picture. Off: sharper, with more contrast, and a little faster."},
             {"motion_blur", "The blending of earlier frames that some effects add."},
@@ -996,6 +997,7 @@ private:
             {"damage_meter", "A mod of this program: under the monster's life plate it shows the damage the monster has taken (total, damage a second over the last 10 seconds, and the last hit). It counts every drop of the monster's life, whoever dealt it, so online it also counts the other hunters. It only reads the game memory, so it is fine online."},
             {"damage_mult", "A cheat: every drop of a large monster's life is multiplied (1x is off). It changes the game's memory: it can break an online hunt or a save. Use it at your own risk. A monster is never killed by the multiplier itself: it is left with 1 life and your next hit kills it."},
             {"inf_items", "A cheat: what you use one at a time in a hunt is not used up (a potion, a bomb, ammo). Combining, moving or selling items counts as usual. It changes the game's memory: it can break an online hunt or a save. Use it at your own risk."},
+            {"inf_sharpness", "A cheat: your weapon does not lose sharpness. Sharpening still works as usual. It changes how the game runs: it can break an online hunt. Use it at your own risk."},
             {"monster_hp", "A mod of this program, not a graphics option: it shows the life of the large monster you hurt last, top right, with its name, and how much it drops as you hit it. It only reads the game memory and changes nothing, so it is fine online."},
             {"Open the HD textures folder", "Opens the folder for HD texture packs (Azahar or Citra format). They are read when the game starts."},
             {"fps", "Caps the game's frame rate. Default is the game's own, Display matches your screen, Unlimited uses all the CPU."},
@@ -1419,6 +1421,7 @@ private:
         items.push_back(Info("Cheats: they change the game's memory. They can break an online hunt or your save: use them at your own risk.", 2));
         items.push_back(Choice("Invincible (cheat)", "invincible", {"off", "on"}));
         items.push_back(Choice("Infinite items (cheat)", "inf_items", {"off", "on"}));
+        items.push_back(Choice("Infinite sharpness (cheat)", "inf_sharpness", {"off", "on"}));
         items.push_back(Choice("Damage multiplier (cheat)", "damage_mult", {"1", "1.5", "2", "3", "5", "10"}));
         {
             Item give = Action("Give items (cheat) >", [this] { SetPage(Page::Items); }, "Open");
@@ -1430,6 +1433,7 @@ private:
         items.push_back(Choice("Cancel sharpening with B (comfort)", "qol_sharpen_cancel", {"off", "on"}));
         items.push_back(Choice("No time limit on the rewards (comfort)", "qol_rewards_no_limit", {"off", "on"}));
         items.push_back(Choice("Send all the rewards to the box (comfort)", "rewards_send_all", {"off", "on"}));
+        items.push_back(Choice("Mark the key quests (comfort)", "key_quests", {"off", "on"}));
         items.push_back(Choice("Hunting HUD size (mod)", "hud_scale", Numbers(40, 100, 5)));
         items.push_back(Choice("Adjust each HUD part", "hud_parts", {"off", "on"}));
         if (host_.value("hud_parts") == "on") {

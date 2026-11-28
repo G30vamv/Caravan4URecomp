@@ -8,6 +8,7 @@
 #include "cheat_rules.h"
 #include "game_addr.h"
 #include "inf_items.h"
+#include "key_quests.h"
 #include "monster_hp.h"
 #include "onescreen.h"
 #include "swkbd_bridge.h"
@@ -214,6 +215,8 @@ struct Options {
     // rewards_send_all: choosing "Send to Item Box" on the quest's rewards screen sends every reward that fits at once
     // (Alfonso's idea, S43; QolRewardsSendAll below), off unless set
     bool rewards_send_all = false;
+    // key_quests: the quest board marks each star's key quests, to do and done (QuestBoardRows below), off unless set
+    bool key_quests = false;
     // single_screen / MH4U_SINGLE_SCREEN: the touch screen's menus drawn on the top screen by the game (onescreen.cpp,
     // after Heavenfall's arrangement); off unless set
     bool single_screen = false;
@@ -229,6 +232,10 @@ struct Options {
     // invincible / inf_items (cheats of this program, off unless set; they write the hunter's memory, so they can break
     // an online hunt or a save: the user's risk, said in the menus): HunterMods below
     bool invincible = false, inf_items = false;
+    // inf_sharpness (a cheat, off unless set): the weapon does not lose sharpness (SharpnessChange below)
+    bool inf_sharpness = false;
+    // trace_hits (a probe for a test hunt): each hit and each step of a monster's damage in the log
+    bool trace_hits = false;
     // damage_mult: every drop of a large monster's life is multiplied (a cheat: it writes the monster's life, so it can break an online hunt)
     float damage_mult = 1.0f;
     float hud_scale = 100.0f;
@@ -449,6 +456,8 @@ void Set(Options& o, const std::string& key, const std::string& value) {
         o.qol_rewards_no_limit = IsOn(value);
     } else if (key == "rewards_send_all") {
         o.rewards_send_all = IsOn(value);
+    } else if (key == "key_quests") {
+        o.key_quests = IsOn(value);
     } else if (key == "single_screen") {
         o.single_screen = IsOn(value);
     } else if (key == "effects") {
@@ -462,6 +471,10 @@ void Set(Options& o, const std::string& key, const std::string& value) {
         o.invincible = IsOn(value);
     } else if (key == "inf_items") {
         o.inf_items = IsOn(value);
+    } else if (key == "inf_sharpness") {
+        o.inf_sharpness = IsOn(value);
+    } else if (key == "trace_hits") {
+        o.trace_hits = IsOn(value);
     } else if (key == "hide_help") {
         OneScreen::SetHideHelp(IsOn(value));
     } else if (key == "probe_hunter") {
@@ -553,6 +566,7 @@ Options LoadOptions(std::vector<std::string>& log) {
         {"MH4U_QOL_SHARPEN_CANCEL", "qol_sharpen_cancel"},
         {"MH4U_QOL_REWARDS_NO_LIMIT", "qol_rewards_no_limit"},
         {"MH4U_REWARDS_SEND_ALL", "rewards_send_all"},
+        {"MH4U_KEY_QUESTS", "key_quests"},
         {"MH4U_SINGLE_SCREEN", "single_screen"},
         {"MH4U_EFFECTS", "effects"}};
     for (const auto& [var, key] : env) {
@@ -3565,6 +3579,186 @@ void CameraTurnByInput(RCtx* ctx, RFunc original) {
     ctx->r[0] = r0;
 }
 
+// ── Key quests marked on the quest board (key_quests, off unless set) ──
+//
+// The board of the village's and the Gathering Hall's quests draws a page of eight rows in 0x00a774a4(board), while its
+// redraw flag is set: each row's colour, then its title (0x009f3974 copies the text it is given into the row). After it,
+// each key quest's row (key_quests.h) gets a mark before its title and a colour of its own: one while it is to be done,
+// another once the save says it is cleared (0x00c21f90). Only what is on screen: the quest and the save stay untouched.
+constexpr u32 BOARD_REDRAW = 0x10921;   // u8: the rows are to be drawn
+constexpr u32 BOARD_GREYING = 0x10971;  // u8: nonzero, the game greys the rows it filters (their colour stays)
+constexpr u32 BOARD_COUNT = 0x10680;    // u16: the page's rows
+constexpr u32 BOARD_IDS = 0x10682;      // u16[8]: their quest numbers
+constexpr u32 BOARD_ROWS = 8;
+GameAddr BOARD_LAYOUT{0x00ed9058};      // u32: the rows' layout
+GameAddr BOARD_TITLES{0x00ed9e70};      // u32[8]: each row's title in it
+GameAddr FN_QUEST_TEXT{0x006acf80};     // (quest holder, 0 the title, quest): the text, or 0
+GameAddr FN_ROW_TEXT{0x009f3974};       // (board, layout, text object, UTF-16 text)
+GameAddr FN_ROW_COLOUR{0x00a10160};     // (board, layout, text object, const u32* colour, as ABGR)
+GameAddr FN_QUEST_CLEARED{0x00c21f90};  // (save, quest): nonzero once cleared
+constexpr u16 KEY_MARK_TO_DO = 0x25c7, KEY_MARK_DONE = 0x25c6;  // an empty diamond, and a filled one
+constexpr u32 KEY_COLOUR_TO_DO = 0xff0a32b4, KEY_COLOUR_DONE = 0xff1e641e;  // red-orange, and green
+constexpr u32 KEY_TITLE_UNITS = 64;     // with the mark and the end
+bool key_quests_logged = false;
+
+void MarkKeyQuests(RCtx* ctx, u32 board) {
+    const u32 save = rd32(ctx, ITEM_BOX_OWNER);  // (what 0x00c21f90 reads the cleared quests from)
+    const u32 holder = rd32(ctx, QUEST_HOLDER);
+    const u32 layout = rd32(ctx, BOARD_LAYOUT);
+    const u32 rows = std::min<u32>(rd16(ctx, board + BOARD_COUNT), BOARD_ROWS);
+    if (!HeapPointer(save) || !HeapPointer(holder)) {
+        return;
+    }
+    const u32 sp = ctx->r[13];
+    const u32 text = (sp - 0x100) & ~7u;                 // the marked title, below the caller's stack
+    const u32 colour = text + KEY_TITLE_UNITS * 2;       // and the colour's word after it
+    ctx->r[13] = text - 8;
+    u32 marked = 0, done = 0;
+    for (u32 row = 0; row < rows; ++row) {
+        const u32 id = rd16(ctx, board + BOARD_IDS + 2 * row);
+        if (!IsKeyQuest(id)) {
+            continue;
+        }
+        const u32 title = CallGame(ctx, FN_QUEST_TEXT, {holder, 0, id});
+        if (title == 0 || rd16(ctx, title) == 0) {
+            continue;  // (its file is not loaded: the row stays as the game drew it)
+        }
+        const bool cleared = (CallGame(ctx, FN_QUEST_CLEARED, {save, id}) & 0xff) != 0;
+        const u32 pane = rd32(ctx, BOARD_TITLES + 4 * row);
+        wr16(ctx, text, cleared ? KEY_MARK_DONE : KEY_MARK_TO_DO);
+        wr16(ctx, text + 2, ' ');
+        u32 n = 2;
+        for (u32 i = 0; n < KEY_TITLE_UNITS - 1; ++i, ++n) {
+            const u16 unit = rd16(ctx, title + 2 * i);
+            if (unit == 0) {
+                break;
+            }
+            wr16(ctx, text + 2 * n, unit);
+        }
+        wr16(ctx, text + 2 * n, 0);
+        CallGame(ctx, FN_ROW_TEXT, {board, layout, pane, text});
+        if (rd8(ctx, board + BOARD_GREYING) == 0) {
+            wr32(ctx, colour, cleared ? KEY_COLOUR_DONE : KEY_COLOUR_TO_DO);
+            CallGame(ctx, FN_ROW_COLOUR, {board, layout, pane, colour});
+        }
+        ++marked;
+        done += cleared ? 1 : 0;
+    }
+    ctx->r[13] = sp;
+    if (marked != 0 && (!key_quests_logged || options.trace_state)) {
+        LogInfo("key quests: {} on this page of the quest board, {} done", marked, done);
+        key_quests_logged = true;
+    }
+}
+
+/// The quest board's rows (0x00a774a4(board)).
+void QuestBoardRows(RCtx* ctx, RFunc original) {
+    const u32 board = ctx->r[0];
+    const bool drawing = options.key_quests && rd8(ctx, board + BOARD_REDRAW) != 0;
+    original(ctx);
+    if (drawing) {
+        MarkKeyQuests(ctx, board);
+    }
+}
+
+// ── Infinite sharpness (inf_sharpness, a cheat, off unless set) ──
+//
+// 0x00b6b25c(hunter, change, flag) is the weapon's sharpness: it acts only for this console's hunter, adds the change
+// to the sharpness ([hunter+0xa29c]+0x294, s16; +0x296 its maximum) and sets the colour (+0x293) by the weapon's table.
+// A change below zero is wear: with the cheat on it does not happen. Sharpening (above zero) goes through as always, and
+// nothing is written by the port: the sharpness stays where it was.
+constexpr u32 SHARPNESS_NOW = 0x294, SHARPNESS_MAX = 0x296;  // s16 in the hunter's item info (HUNTER_ITEMS)
+constexpr u32 SHARPNESS_COLOUR = 0x293;                      // u8: 0 red to 6 purple
+u32 sharpness_kept = 0;  // wears ignored since the boot
+
+void SharpnessChange(RCtx* ctx, RFunc original) {
+    const u32 hunter = ctx->r[0];
+    const s32 change = static_cast<s32>(ctx->r[1]);
+    if (!options.inf_sharpness || change >= 0) {
+        original(ctx);
+        return;
+    }
+    if (++sharpness_kept <= 5 || (sharpness_kept % 100) == 0) {
+        const u32 items = HeapPointer(hunter) ? rd32(ctx, hunter + HUNTER_ITEMS) : 0;
+        if (HeapPointer(items)) {
+            LogInfo("inf_sharpness: a wear of {} ignored ({} so far); sharpness {} of {}, colour {}", change,
+                    sharpness_kept, static_cast<s16>(rd16(ctx, items + SHARPNESS_NOW)),
+                    static_cast<s16>(rd16(ctx, items + SHARPNESS_MAX)), rd8(ctx, items + SHARPNESS_COLOUR));
+        }
+    }
+    rc_hook_return(ctx);
+}
+
+// ── The hits and the monsters' damage (trace_hits, a probe for a test hunt, off unless set: it only reads) ──
+//
+// 0x00be9c14(.., hit, target, ..) works out a hit. hit+0x66 says who attacks (1 a hunter: the pointer at +0xc, or at
+// +0x68 when the byte at +0x10 is not 0). Each hit on a monster waits in its data (monster+0xe28; eight parts at +0x4b4,
+// s16 each, and one more at +0x7a6e) until 0x009200cc(monster) takes it from its life (+0x3e8, the most +0x3ec). The
+// log shows both, so that a hunt tells which console works out whose hits.
+constexpr u32 HIT_ATTACK_KIND = 0x66, HIT_ATTACKER = 0xc, HIT_ATTACKER_OTHER = 0x68, HIT_ATTACKER_PICK = 0x10;
+constexpr u32 MONSTER_DATA = 0xe28, MONSTER_DATA_KIND = 0x1c0, MONSTER_DATA_LIFE = 0x3e8, MONSTER_DATA_LIFE_MAX = 0x3ec;
+constexpr u32 MONSTER_DATA_PENDING = 0x4b4, MONSTER_DATA_PENDING_MORE = 0x7a6e, MONSTER_PARTS = 8;
+constexpr u32 TRACE_HITS_LINES = 6000;  // a boot's, at most
+u32 trace_hits_lines = 0;
+
+/// The monster's data block, or 0.
+u32 MonsterData(RCtx* ctx, u32 monster) {
+    const u32 data = HeapPointer(monster) ? rd32(ctx, monster + MONSTER_DATA) : 0;
+    return HeapPointer(data) ? data : 0;
+}
+
+s32 PendingDamage(RCtx* ctx, u32 data) {
+    s32 sum = 0;
+    for (u32 i = 0; i < MONSTER_PARTS; ++i) {
+        sum += static_cast<s16>(rd16(ctx, data + MONSTER_DATA_PENDING + 2 * i));
+    }
+    return sum;
+}
+
+void HitWorkedOut(RCtx* ctx, RFunc original) {
+    if (!options.trace_hits || trace_hits_lines >= TRACE_HITS_LINES) {
+        original(ctx);
+        return;
+    }
+    const u32 hit = ctx->r[1], target = ctx->r[2];
+    const u8 kind = HeapPointer(hit) ? rd8(ctx, hit + HIT_ATTACK_KIND) : 0xff;
+    u32 attacker = 0;
+    if (kind == 1) {
+        attacker = rd32(ctx, hit + (rd8(ctx, hit + HIT_ATTACKER_PICK) == 0 ? HIT_ATTACKER : HIT_ATTACKER_OTHER));
+    }
+    // (asked before the original runs: it changes the registers CallGame keeps)
+    const int local = HeapPointer(attacker) ? (CallGame(ctx, FN_IS_LOCAL, {attacker}) != 0 ? 1 : 0) : -1;
+    const u32 data = MonsterData(ctx, target);
+    const s32 before = data ? PendingDamage(ctx, data) : 0;
+    original(ctx);
+    // (the original has returned: only memory is read now)
+    ++trace_hits_lines;
+    LogInfo("hit: frame {} kind {} attacker {:08X} {} target {:08X} monster {} life {} pending {} -> {}", frames, kind,
+            attacker, local == 1 ? "mine" : local == 0 ? "another's" : "-", target,
+            data ? rd8(ctx, data + MONSTER_DATA_KIND) : 0, data ? static_cast<s32>(rd32(ctx, data + MONSTER_DATA_LIFE)) : 0,
+            before, data ? PendingDamage(ctx, data) : 0);
+}
+
+void MonsterDamageStep(RCtx* ctx, RFunc original) {
+    const u32 monster = ctx->r[0];
+    const u32 data = options.trace_hits && trace_hits_lines < TRACE_HITS_LINES ? MonsterData(ctx, monster) : 0;
+    if (!data) {
+        original(ctx);
+        return;
+    }
+    const s32 life = static_cast<s32>(rd32(ctx, data + MONSTER_DATA_LIFE));
+    const s32 pending = PendingDamage(ctx, data);
+    const s32 more = static_cast<s16>(rd16(ctx, data + MONSTER_DATA_PENDING_MORE));
+    original(ctx);
+    const s32 left = static_cast<s32>(rd32(ctx, data + MONSTER_DATA_LIFE));
+    if (left != life) {
+        ++trace_hits_lines;
+        LogInfo("apply: frame {} monster {:08X} kind {} pending {} more {} life {} -> {} of {}", frames, monster,
+                rd8(ctx, data + MONSTER_DATA_KIND), pending, more, life, left,
+                static_cast<s32>(rd32(ctx, data + MONSTER_DATA_LIFE_MAX)));
+    }
+}
+
 struct Hook {
     u32 addr;          // USA v1.3.0's (config/hooks.txt)
     const char* name;  // as in config/hooks.txt
@@ -3588,6 +3782,10 @@ constexpr Hook HOOKS[] = {
     {0x0065c18c, "aQuest::playing", QuestPlaying},
     {0x00ae65a4, "nLayout::objectConstants", LayoutObjectConstants},
     {0x00b92e24, "QuestHud::updatePanels", QuestPanels},
+    {0x00a774a4, "uQuestBoard::drawRows", QuestBoardRows},
+    {0x00b6b25c, "uPlayer::addSharpness", SharpnessChange},
+    {0x00be9c14, "sCollision::calcHit", HitWorkedOut},
+    {0x009200cc, "uEnemy::applyDamage", MonsterDamageStep},
     {0x002bc238, "uBloomFilter::render", FilterRender},
     {0x003b0804, "uMotionBlurFilter::render", FilterRender},
     {0x001b0890, "uDOFFilter::render", FilterRender},
@@ -3995,9 +4193,9 @@ bool SetOption(const std::string& key, const std::string& value) {
         "target", "skip", "skip_panel", "skip_panel_scene", "skip_anywhere", "skip_hint", "skip_end", "skip_end_hold", "touch_overlay",
         "quest_overlay", "target_overlay",
         "hud_edges", "trace_frames", "trace_layout", "trace_panels", "bloom", "motion_blur",
-        "depth_of_field", "radial_blur", "haze", "trace_filters", "trace_state", "item_bar", "hud_probe", "hud_scale", "hud_parts", "probe_hunter", "hide_help", "invincible", "inf_items", "damage_mult",
+        "depth_of_field", "radial_blur", "haze", "trace_filters", "trace_state", "item_bar", "hud_probe", "hud_scale", "hud_parts", "probe_hunter", "hide_help", "invincible", "inf_items", "inf_sharpness", "trace_hits", "damage_mult",
         "qol_hold_gather", "qol_flex_cancel", "qol_sharpen_cancel", "qol_rewards_no_limit", "rewards_send_all",
-        "single_screen", "effects"};
+        "key_quests", "single_screen", "effects"};
     if (std::find(std::begin(live), std::end(live), key) == std::end(live) && HudPartIndex(key) < 0 &&
         HudScalePartIndex(key) < 0) {
         return false;
