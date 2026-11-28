@@ -7,7 +7,11 @@
 //   - while a hunt is on, with its own screen up (no menu, box or reward screen), and not right after one of those;
 //   - one slot changed in the frame, and no other (a move, a swap, a combination, the quest taking its supplies back change two
 //     or more);
-//   - it holds one less of the same item, or it held one and is empty now (the game empties the slot with the last one).
+//   - it holds one less of the same item, or it held one and is empty now (the game empties the slot with the last one);
+//   - or, in the item pouch, it held one and holds another item now: a tool that breaks as something is gathered leaves its
+//     slot to it. The tool goes back and the new item moves to a free slot (with none free, nothing is touched).
+// And when the game takes the same one away again right after it was put back, it means it: carried cannon ammo that breaks
+// is taken in every frame until it is gone (a hunt of 2026-11-27). It is left as the game wants it.
 // Everything else is taken as it is.
 #pragma once
 
@@ -23,6 +27,7 @@ constexpr std::size_t SLOTS = 32;
 constexpr std::size_t FIRST_ITEM_SLOT = 8;  // 0..7 the gunner's pouch, 8..31 the item pouch
 constexpr std::uint16_t NO_ITEM = 0x4d5;  // (an empty slot, as 0 is)
 constexpr std::uint32_t SETTLE_FRAMES = 30;  // of hunting, after anything else, before a drop is taken for a use
+constexpr std::uint32_t AGAIN_FRAMES = 3;    // no hunter uses the same item twice in this many
 
 struct Slot {
     std::uint16_t id = 0;
@@ -65,6 +70,8 @@ enum class Verdict {
     JustResumed,   // changed right after one of those
     SeveralSlots,  // more than one slot changed
     NotOneUse,     // not one less of the same item: a pick-up, more than one gone, another item
+    TakenAgain,    // gone again right after it was put back
+    NoRoom,        // another item took the slot of the last one, and no slot is free for it
 };
 
 struct Change {
@@ -72,6 +79,7 @@ struct Change {
     std::size_t slot = 0;  // the first slot that changed
     Slot was, now;
     std::uint32_t changed = 0;  // how many slots did
+    int moved_to = -1;          // with PutBack: where the item that had taken `slot` goes (also to be written)
 };
 
 class Keeper {
@@ -80,16 +88,18 @@ public:
     void Forget() {
         known_ = false;
         calm_ = 0;
+        since_ = AGAIN_FRAMES + 1;
     }
 
     // One frame. `pouch` is what the game holds now; `hunting`: whether a drop now can be the hunter using an item. With
-    // PutBack, `pouch[slot]` is already as it must be written.
+    // PutBack, `pouch[slot]` (and `pouch[moved_to]`, if any) is already as it must be written.
     Change Step(Pouch& pouch, bool hunting) {
         if (!hunting) {
             calm_ = 0;
         } else if (calm_ <= SETTLE_FRAMES) {
             ++calm_;
         }
+        if (since_ <= AGAIN_FRAMES) ++since_;
         Change change;
         if (!known_) {
             last_ = pouch;
@@ -111,11 +121,27 @@ public:
                 change.verdict = Verdict::JustResumed;
             } else if (change.changed > 1) {
                 change.verdict = Verdict::SeveralSlots;
-            } else if (!OneUsed(change.was, change.now)) {
-                change.verdict = Verdict::NotOneUse;
+            } else if (OneUsed(change.was, change.now)) {
+                if (since_ <= AGAIN_FRAMES && change.slot == put_slot_ && SameSlot(change.was, put_)) {
+                    change.verdict = Verdict::TakenAgain;
+                } else {
+                    PutBackIn(pouch, change);
+                }
+            } else if (Replaced(change)) {
+                for (std::size_t i = FIRST_ITEM_SLOT; i < SLOTS; ++i) {
+                    if (Empty(pouch[i])) {
+                        change.moved_to = static_cast<int>(i);
+                        break;
+                    }
+                }
+                if (change.moved_to < 0) {
+                    change.verdict = Verdict::NoRoom;
+                } else {
+                    pouch[static_cast<std::size_t>(change.moved_to)] = change.now;
+                    PutBackIn(pouch, change);
+                }
             } else {
-                change.verdict = Verdict::PutBack;
-                pouch[change.slot] = change.was;
+                change.verdict = Verdict::NotOneUse;
             }
         }
         last_ = pouch;
@@ -123,9 +149,25 @@ public:
     }
 
 private:
+    // the last one of an item is gone and its slot already holds another one
+    static bool Replaced(const Change& c) {
+        return c.slot >= FIRST_ITEM_SLOT && !Empty(c.was) && c.was.count == 1 && !Empty(c.now) && c.now.id != c.was.id &&
+               c.now.count >= 1;
+    }
+    void PutBackIn(Pouch& pouch, Change& change) {
+        change.verdict = Verdict::PutBack;
+        pouch[change.slot] = change.was;
+        put_slot_ = change.slot;
+        put_ = change.was;
+        since_ = 0;
+    }
+
     Pouch last_{};
     bool known_ = false;
     std::uint32_t calm_ = 0;
+    std::size_t put_slot_ = 0;  // the last one put back, and how many frames ago
+    Slot put_{};
+    std::uint32_t since_ = AGAIN_FRAMES + 1;
 };
 
 }  // namespace Port::InfItems

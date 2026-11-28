@@ -3083,6 +3083,9 @@ void HunterMods(RCtx* ctx) {
     static Cheats::KeptHealth health, recoverable;
     static InfItems::Keeper pouch_keeper;
     static int pouch_lines = 0;
+    static std::array<u32, 7> pouch_last{};  // the last change seen: one that repeats at once is only counted in the log
+    static decltype(frames) pouch_last_frame{};
+    static int pouch_repeats = 0;
     int weapon = -1;
     const u32 hunter = LocalHunter(ctx, &weapon);
     if (hunter == 0) {
@@ -3117,19 +3120,37 @@ void HunterMods(RCtx* ctx) {
         const InfItems::Change change = pouch_keeper.Step(pouch, why == nullptr);
         if (change.verdict == InfItems::Verdict::Same) return;
         if (change.verdict == InfItems::Verdict::PutBack) {
-            wr16(ctx, block + 0x236 + 4 * static_cast<u32>(change.slot), change.was.id);
-            wr16(ctx, block + 0x238 + 4 * static_cast<u32>(change.slot), static_cast<u16>(change.was.count));
+            const auto write = [&](std::size_t slot) {
+                wr16(ctx, block + 0x236 + 4 * static_cast<u32>(slot), pouch[slot].id);
+                wr16(ctx, block + 0x238 + 4 * static_cast<u32>(slot), static_cast<u16>(pouch[slot].count));
+            };
+            if (change.moved_to >= 0) write(static_cast<std::size_t>(change.moved_to));  // (first: what took the slot is kept)
+            write(change.slot);
         }
-        if (pouch_lines < 600) {
+        const char* done = change.verdict == InfItems::Verdict::PutBack        ? "put back"
+                           : change.verdict == InfItems::Verdict::NotHunting   ? why
+                           : change.verdict == InfItems::Verdict::JustResumed  ? "just back to the hunt"
+                           : change.verdict == InfItems::Verdict::SeveralSlots ? "several slots at once"
+                           : change.verdict == InfItems::Verdict::TakenAgain   ? "taken again right after it was put back"
+                           : change.verdict == InfItems::Verdict::NoRoom       ? "no free slot for what took its place"
+                                                                               : "not one item used";
+        // what happened, without the frame: the same line at once again is only counted
+        const std::array<u32, 7> now_logged{static_cast<u32>(change.slot), change.was.id, static_cast<u32>(change.was.count),
+                                            change.now.id, static_cast<u32>(change.now.count),
+                                            static_cast<u32>(change.verdict), static_cast<u32>(change.moved_to)};
+        const bool again = now_logged == pouch_last && frames - pouch_last_frame <= 5;
+        pouch_last = now_logged;
+        pouch_last_frame = frames;
+        if (again) {
+            ++pouch_repeats;
+        } else if (pouch_lines < 3000) {
             ++pouch_lines;
-            const char* done = change.verdict == InfItems::Verdict::PutBack      ? "put back"
-                               : change.verdict == InfItems::Verdict::NotHunting ? why
-                               : change.verdict == InfItems::Verdict::JustResumed ? "just back to the hunt"
-                               : change.verdict == InfItems::Verdict::SeveralSlots ? "several slots at once"
-                                                                                   : "not one item used";
+            if (pouch_repeats > 0) LogInfo("items: the change before happened {} more time(s) in a row", pouch_repeats);
+            pouch_repeats = 0;
             LogInfo("items: frame {} slot {} item {:X} x{} -> item {:X} x{} ({} slot(s); quest status {}, hud {}): {}{}", frames,
                     change.slot, change.was.id, change.was.count, change.now.id, change.now.count, change.changed, status, hud,
                     change.verdict == InfItems::Verdict::PutBack ? "" : "left as it is, ", done);
+            if (change.moved_to >= 0) LogInfo("items: what had taken slot {} moved to slot {}", change.slot, change.moved_to);
         }
     }
 }
