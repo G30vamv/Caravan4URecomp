@@ -1319,8 +1319,19 @@ void LayoutObjectConstants(RCtx* ctx, RFunc original) {
     const float dx = HUD_SIDE[part] * (rows != 0 ? (static_cast<float>(rows) - TOP_ROWS) / 2.0f : 0.0f) +
                      options.hud_dx[part];
     float dy = options.hud_dy[part];
-    if (part == HUD_MAP && MonsterHp::Enabled().load(std::memory_order_relaxed)) {
-        dy += 14.0f;  // (the monster's life plate sits over the map's top: the map goes down a little)
+    if (part == HUD_MAP) {  // (the monster's life plate and the damage meter sit over its top: it goes down under them)
+        const float bottom = MonsterHp::PanelBottom().load(std::memory_order_relaxed);
+        const float scale = std::clamp(options.hud_scale * (options.hud_parts ? options.hud_part_scale[part] : 100.0f) / 10000.0f,
+                                       0.4f, 1.0f);
+        const float drop = MonsterHp::MapDrop(bottom, scale);
+        dy += drop;
+        static float logged = 0.0f;
+        static int lines = 0;
+        if (std::fabs(drop - logged) >= 1.0f && lines < 40) {
+            ++lines;
+            logged = drop;
+            LogInfo("hud: area map lowered {:.1f} (panel ends at {:.1f} of 240, map at {:.0f}%)", drop, bottom, scale * 100.0f);
+        }
     }
     if (dx != 0 || dy != 0) {
         WriteF32(ctx, constants, ReadF32(ctx, constants) - dx);

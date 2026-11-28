@@ -174,6 +174,24 @@ inline std::atomic<bool>& PartsWanted() {
     return wanted;
 }
 
+// How far down the panel at the top right reaches, in the game's 400x240 top screen (0: nothing is drawn there). The shell
+// sets it as it draws; the hook that places the area map reads it.
+inline std::atomic<float>& PanelBottom() {
+    static std::atomic<float> bottom{0.0f};
+    return bottom;
+}
+
+// Where the area map begins at the HUD's full size: its layers hang from y 16 (the "probe: top-screen object" lines), and a
+// little is allowed for the art above that.
+constexpr float MAP_TOP = 14.0f;
+
+// How far the map goes down to stay under the panel, in the map's own pixels (what it is moved by is drawn at `scale`, about
+// the top of the screen: a smaller HUD sits higher, and each of its pixels is a smaller one).
+inline float MapDrop(float panel_bottom, float scale) {
+    if (!(panel_bottom > 0.0f) || !(scale > 0.0f)) return 0.0f;
+    return std::clamp((panel_bottom + 2.0f - scale * MAP_TOP) / scale, 0.0f, 200.0f);
+}
+
 // The monsters of this frame (all of them: the ones not in the list are gone).
 inline void Poll(const std::vector<Sample>& samples) {
     const double now = detail::Now();

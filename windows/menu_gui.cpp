@@ -7,6 +7,7 @@
 #include "menu_gui.h"
 
 #include "gpu/backend/vulkan_access.h"
+#include "monster_hp.h"
 
 #define IMGUI_DEFINE_MATH_OPERATORS
 #define IMGUI_IMPL_VULKAN_NO_PROTOTYPES
@@ -482,6 +483,7 @@ private:
             trails[bar.id] = trail;
         }
         trails_ = std::move(trails);
+        if (view.bars.empty() && !view.meter.show) Port::MonsterHp::PanelBottom().store(0.0f);
         if (view.bars.empty() && view.end_wait <= 0.0f && !view.end_asked && view.map_hint.empty() && !view.meter.show) return;
         const float u = std::max(0.7f, sh / 720.0f);
         Painter p;
@@ -564,6 +566,9 @@ private:
                 p.Write(font_, 17.0f * bu, cx, mp.y0 + 31.0f * bu, Align::Center, C(kCream), values[i]->c_str());
             }
             y += mh + 8.0f * bu;
+        }
+        if (!view.bars.empty() || view.meter.show) {  // where the panel ends, for the area map under it (only at the right)
+            Port::MonsterHp::PanelBottom().store(view.bar_pos == 0 ? y * 240.0f / std::max(1.0f, sh) : 0.0f);
         }
         if (!view.map_hint.empty()) {  // over the world map's Solo / multiplayer button (the bar below the map: its middle is at 200, 220.7 of the 400 x 240 top screen)
             const float unit = sh / 240.0f;

@@ -386,6 +386,7 @@ private:
             const std::string north = kind == 2 ? std::string(1, char(1)) : std::string("Y");  // (character 1: the hint draws a triangle)
             view.map_hint = (es ? "Abrir con\n" : "Open with\n") + (kind == 0 ? std::string("N") : north + (es ? " o N" : " or N"));
         }
+        if (view.bars.empty() && !view.meter.show) Port::MonsterHp::PanelBottom().store(0.0f);  // (the map goes back up)
         if (!view.bars.empty() || view.end_wait > 0.0f || view.end_asked || !view.map_hint.empty() || view.meter.show) menu->DrawHud(recorder, width, height, view);
     }
 
