@@ -10,10 +10,10 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import stat
 import subprocess
-import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -350,6 +350,93 @@ def check(current_version: str, base_dir: str) -> UpdateInfo | None:
     return info
 
 
+def _staging_folder(parent, prefix):
+    """A new folder that takes its permissions from `parent`. Not tempfile.mkdtemp: on Windows (Python 3.12.4 and later) its
+    folder lets in only SYSTEM, the administrators and the owner, and a file moved out of it into the installation keeps that.
+    With the administrators as owner, the player could not open the game or the launcher."""
+    for _ in range(100):
+        path = parent / (prefix + secrets.token_hex(4))
+        try:
+            path.mkdir()
+            return path
+        except FileExistsError:
+            continue
+    raise FileExistsError(f"No free folder name in {parent}")
+
+
+# what the player owns is not looked at: the updater never writes there
+_NOT_REPAIRED = {"game", "user"}
+
+
+def repair_permissions(base_dir) -> tuple:
+    """Gives their folder's normal permissions back to the files an earlier updater left closed (see _staging_folder): they are
+    the ones with an entry for "owner rights". The launcher calls this when it opens: the update from a version with that
+    mistake is applied by that version's updater. Returns (repaired, failed)."""
+    if os.name != "nt":
+        return 0, 0
+    import ctypes
+    from ctypes import wintypes
+
+    advapi = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    pointer = ctypes.c_void_p
+    advapi.GetNamedSecurityInfoW.restype = wintypes.DWORD
+    advapi.GetNamedSecurityInfoW.argtypes = (wintypes.LPCWSTR, ctypes.c_int, wintypes.DWORD, pointer, pointer, pointer,
+                                             pointer, ctypes.POINTER(pointer))
+    advapi.SetNamedSecurityInfoW.restype = wintypes.DWORD
+    advapi.SetNamedSecurityInfoW.argtypes = (wintypes.LPWSTR, ctypes.c_int, wintypes.DWORD, pointer, pointer, pointer, pointer)
+    advapi.ConvertSecurityDescriptorToStringSecurityDescriptorW.argtypes = (pointer, wintypes.DWORD, wintypes.DWORD,
+                                                                            ctypes.POINTER(pointer), pointer)
+    advapi.InitializeAcl.argtypes = (pointer, wintypes.DWORD, wintypes.DWORD)
+    kernel.LocalFree.argtypes = (pointer,)
+    kernel.LocalFree.restype = pointer
+    file_object, dacl, inherit_again = 1, 0x4, 0x20000000
+
+    def closed(path):
+        descriptor, text = pointer(), pointer()
+        if advapi.GetNamedSecurityInfoW(path, file_object, dacl, None, None, None, None, ctypes.byref(descriptor)):
+            return False
+        try:
+            if not advapi.ConvertSecurityDescriptorToStringSecurityDescriptorW(descriptor, 1, dacl, ctypes.byref(text), None):
+                return False
+            try:
+                return ";;;OW)" in ctypes.wstring_at(text)
+            finally:
+                kernel.LocalFree(text)
+        finally:
+            kernel.LocalFree(descriptor)
+
+    def reset(path):
+        empty = ctypes.create_string_buffer(8)  # an empty list (never a null one, which would let everyone in)
+        if not advapi.InitializeAcl(empty, len(empty), 2):
+            return False
+        name = ctypes.create_unicode_buffer(path)
+        return advapi.SetNamedSecurityInfoW(name, file_object, dacl | inherit_again, None, None, empty, None) == 0
+
+    base = str(Path(base_dir).resolve())
+    repaired = failed = 0
+    for folder, folders, files in os.walk(base):  # (top down: a folder is repaired before it is listed)
+        if folder == base:
+            folders[:] = [name for name in folders if name.casefold() not in _NOT_REPAIRED]
+        kept = []
+        for name, is_folder in [(n, True) for n in folders] + [(n, False) for n in files]:
+            path = os.path.join(folder, name)
+            try:
+                if _reparse(os.lstat(path)):
+                    continue
+            except OSError:
+                continue
+            if closed(path):
+                if reset(path):
+                    repaired += 1
+                else:
+                    failed += 1
+            if is_folder:
+                kept.append(name)
+        folders[:] = kept
+    return repaired, failed
+
+
 def download(info, base_dir, progress=None) -> str:
     _validate_files(info.files, testing=bool(os.environ.get(MANIFEST_ENV)))
     stage = None
@@ -359,7 +446,7 @@ def download(info, base_dir, progress=None) -> str:
         base = Path(base_dir).resolve(strict=True)
         updates = owned_path(base, UPDATE_DIR)
         updates.mkdir(exist_ok=True)
-        stage = Path(tempfile.mkdtemp(prefix="apply-", dir=updates))
+        stage = _staging_folder(updates, "apply-")
         for entry in info.files:
             relative = entry["path"]
             dest = stage / "files" / relative
@@ -828,7 +915,7 @@ def rollback_script(base_dir) -> str | None:
             safe_path(f"{directory}/placeholder.txt")
         updates = owned_path(base, UPDATE_DIR)
         updates.mkdir(exist_ok=True)
-        stage = Path(tempfile.mkdtemp(prefix="undo-", dir=updates))
+        stage = _staging_folder(updates, "undo-")
         plan.update(undo=True, launcher_pid=os.getpid(), snapshot=snapshot.name)
         return _write_transaction(stage, plan, "rollback_update.bat")
     except (OSError, ValueError, TypeError, KeyError) as error:

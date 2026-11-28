@@ -328,6 +328,10 @@ class C4ULauncherApp(C4ULogic):
             self.ui_queue.put(("call", (ms, fn)))
 
     def _prune(self):
+        try:  # files an earlier updater left closed to the player
+            c4u_updater.repair_permissions(self.base_dir)
+        except Exception:
+            pass
         try:
             c4u_updater.prune_backups(self.base_dir)
         except Exception:
