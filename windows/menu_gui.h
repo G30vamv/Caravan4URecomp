@@ -73,6 +73,9 @@ struct HudBar {
     int hp = 0, max = 1;
     float since_hit = 99.0f;  // seconds since its life last went down
     bool dead = false;
+    std::string size_text;    // "1902.4 cm" ("": not shown)
+    std::string crown_text;   // the crown's words ("": it has none)
+    bool crown_silver = false;
 };
 // The damage meter (the ini's damage_meter): what the monster being fought has taken, drawn under its life plate.
 struct HudMeter {

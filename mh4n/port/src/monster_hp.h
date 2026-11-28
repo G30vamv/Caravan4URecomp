@@ -23,7 +23,50 @@ struct Sample {
     std::int32_t hp = 0;
     std::int32_t max = 0;
     bool dead = false;
+    float size_cm = 0.0f;  // as the guild card would write it (0: the game gives it none)
+    int crown = 0;         // CROWN_*
 };
+
+// The game's size crowns (what 0x0068877c answers).
+constexpr int CROWN_NONE = 0, CROWN_GOLD_LARGE = 1, CROWN_SILVER_LARGE = 2, CROWN_GOLD_SMALL = 3;
+
+struct SizeAndCrown {
+    float cm = 0.0f;
+    int crown = CROWN_NONE;
+};
+
+// The kind a monster's size record is kept under (0x00ac9074): some variants count as their species.
+inline std::uint32_t RecordKind(std::uint32_t kind) {
+    switch (kind) {
+    case 0x2b: case 0x71: return 0x2a;
+    case 0x2d: case 0x70: return 0x13;
+    case 0x4e: case 0x4f: case 0x75: return 0x4d;
+    case 0x52: return 0x1f;
+    case 0x61: return 0x1c;
+    case 0x62: return 0x2c;
+    case 0x72: return 0x30;
+    case 0x73: return 0x28;
+    case 0x77: return 0x63;
+    case 0x78: return 0x5d;
+    case 0x79: return 0x0b;
+    case 0x7a: return 0x58;
+    default: return kind;
+    }
+}
+
+// The game's own arithmetic (0x0068877c): the monster's scale is kept as a whole percent; `base` is the species' size in cm
+// and small / silver / gold the ratios its crowns start at (-1: it has none).
+inline SizeAndCrown SizeOf(float base, float small, float silver, float gold, float scale) {
+    SizeAndCrown out;
+    if (!(base > 0.0f) || !(scale > 0.0f && scale < 10.0f)) return out;
+    const float ratio = static_cast<float>(static_cast<std::uint16_t>(scale * 100.0f)) * 0.01f;
+    out.cm = base * ratio;
+    if (!(small >= 0.0f)) return out;
+    if (ratio <= small) out.crown = CROWN_GOLD_SMALL;
+    else if (gold <= ratio) out.crown = CROWN_GOLD_LARGE;
+    else if (ratio >= silver) out.crown = CROWN_SILVER_LARGE;
+    return out;
+}
 
 struct Entry {
     std::uint32_t actor = 0;
@@ -31,6 +74,8 @@ struct Entry {
     std::int32_t hp = 0;
     std::int32_t max = 0;
     bool dead = false;
+    float size_cm = 0.0f;
+    int crown = CROWN_NONE;
     double hit_at = 0.0;      // when its life last went down (seconds, steady clock; 0: never)
     double dead_at = 0.0;     // when it was first seen dead
     int order = 0;            // 1, 2, ... in the order the monsters were first seen
@@ -106,6 +151,8 @@ inline void Poll(const std::vector<Sample>& samples) {
         e.max = sample.max;
         if (sample.dead && !e.dead) e.dead_at = now;
         e.dead = sample.dead;
+        e.size_cm = sample.size_cm;
+        e.crown = sample.crown;
         // a monster that fell leaves the panel a few seconds later
         if (e.dead && now - e.dead_at > 6.0) continue;
         next.push_back(e);

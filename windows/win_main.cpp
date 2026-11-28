@@ -333,6 +333,7 @@ public:
     std::atomic<int> monster_hp_size{100};      // monster_hp_size: the plate's size, percent
     std::atomic<int> monster_hp_pos{0};         // monster_hp_pos: 0 right, 1 left, 2 middle
     std::atomic<bool> monster_hp_percent{false};  // monster_hp_percent: the percent of life left over the bar
+    std::atomic<bool> monster_size{false};        // monster_size: its size and the crown it would give, under the bar
     std::atomic<bool> show_damage{false};       // damage_meter: what the monster has taken
     std::atomic<bool> hud_spanish{false};
     // the monsters' names of the user's own game (monster_names.txt, made by tools/monster_names.py): row of the monster table -> name,
@@ -387,6 +388,18 @@ private:
         if (!view.bars.empty() || view.end_wait > 0.0f || view.end_asked || !view.map_hint.empty() || view.meter.show) menu->DrawHud(recorder, width, height, view);
     }
 
+    // the words of a monster's size line (monster_size)
+    void SetSize(ingame::HudBar& bar, float cm, int crown) const {
+        const bool es = hud_spanish.load();
+        char text[48];
+        std::snprintf(text, sizeof text, es ? "Tamaño %.1f cm" : "Size %.1f cm", cm);
+        bar.size_text = text;
+        if (crown == Port::MonsterHp::CROWN_GOLD_LARGE) bar.crown_text = es ? "Oro grande" : "Large gold";
+        if (crown == Port::MonsterHp::CROWN_SILVER_LARGE) bar.crown_text = es ? "Plata grande" : "Large silver";
+        if (crown == Port::MonsterHp::CROWN_GOLD_SMALL) bar.crown_text = es ? "Oro pequeño" : "Small gold";
+        bar.crown_silver = crown == Port::MonsterHp::CROWN_SILVER_LARGE;
+    }
+
     // the monster the hunter hurt last (monster_hp.h), as the menu's drawing wants it
     ingame::HudView MonsterView() const {
         if (!show_monster_hp.load() && !show_damage.load()) return {};
@@ -402,6 +415,7 @@ private:
             const int step = static_cast<int>(cycle / 1.5);  // eight hits a cycle
             bar.hp = std::max(0, bar.max - step * 3300);
             bar.since_hit = static_cast<float>(cycle - step * 1.5);
+            if (monster_size.load()) SetSize(bar, 1902.4f, 1 + static_cast<int>(t / 12.0) % 3);
             demo.bars.push_back(bar);
             return demo;
         }
@@ -436,6 +450,7 @@ private:
             bar.max = e.max;
             bar.since_hit = e.hit_at > 0.0 ? static_cast<float>(snapshot.now - e.hit_at) : 99.0f;
             bar.dead = e.dead;
+            if (monster_size.load() && e.size_cm > 0.0f) SetSize(bar, e.size_cm, e.crown);
             view.bars.push_back(std::move(bar));
         }
         view.bar_scale = static_cast<float>(monster_hp_size.load()) / 100.0f;
@@ -921,7 +936,7 @@ struct Ini {
             {"Audio", {"volume"}},
             {"Controls", {"kick", "target", "skip_end", "skip_end_hold", "skip_key", "skip_pad", "map_key", "map_pad", "circle_pad_pro", "mouse_camera", "hid_pads", "hidhide_ask"}},
             {"Online", {"nick", "join_address", "host_port", "lobby", "online_touch"}},
-            {"Mods", {"monster_hp", "qol_hold_gather", "qol_flex_cancel", "qol_sharpen_cancel", "qol_rewards_no_limit", "rewards_send_all", "key_quests", "invincible", "inf_items", "inf_sharpness", "trace_hits", "damage_mult", "damage_meter", "monster_hp_size", "monster_hp_pos", "monster_hp_percent", "hud_scale", "hud_parts", "hud_scale_clock", "hud_scale_bars", "hud_scale_sharpness", "hud_scale_party", "hud_scale_map", "hud_scale_target", "hud_scale_items"}},
+            {"Mods", {"monster_hp", "qol_hold_gather", "qol_flex_cancel", "qol_sharpen_cancel", "qol_rewards_no_limit", "rewards_send_all", "key_quests", "invincible", "inf_items", "inf_sharpness", "trace_hits", "damage_mult", "damage_meter", "monster_hp_size", "monster_hp_pos", "monster_hp_percent", "monster_size", "hud_scale", "hud_parts", "hud_scale_clock", "hud_scale_bars", "hud_scale_sharpness", "hud_scale_party", "hud_scale_map", "hud_scale_target", "hud_scale_items"}},
             {"Other", {"language", "discord_presence", "auto_backup", "trace_panels"}},
         };
         std::vector<std::string> out;
@@ -1362,6 +1377,7 @@ int main(int argc, char** argv) {
     int monster_hp_size = std::clamp(std::atoi(ini.Get("monster_hp_size", "100").c_str()), 50, 200);
     std::string monster_hp_pos = ini.Get("monster_hp_pos", "right");  // right | left | middle
     bool monster_hp_percent = on(ini.Get("monster_hp_percent"), false);
+    bool monster_size = on(ini.Get("monster_size"), false);
     const auto pos_index = [](const std::string& v) { return v == "left" ? 1 : v == "middle" ? 2 : 0; };
     std::string volume_value = ini.Get("volume", "50");  // percent, 0 to 100
     int display_index = std::atoi(ini.Get("display", "-1").c_str());  // -1: the first display that is not the primary
@@ -1753,6 +1769,7 @@ int main(int argc, char** argv) {
     g_cursor.monster_hp_size.store(monster_hp_size);
     g_cursor.monster_hp_pos.store(pos_index(monster_hp_pos));
     g_cursor.monster_hp_percent.store(monster_hp_percent);
+    g_cursor.monster_size.store(monster_size);
     Port::MonsterHp::Enabled().store(show_monster_hp || show_damage);
     {
         std::string hud_lang = ini.Get("language", "auto");
@@ -2070,6 +2087,7 @@ int main(int argc, char** argv) {
         if (key == "monster_hp_size") return std::to_string(monster_hp_size);
         if (key == "monster_hp_pos") return monster_hp_pos;
         if (key == "monster_hp_percent") return monster_hp_percent ? "on" : "off";
+        if (key == "monster_size") return monster_size ? "on" : "off";
         if (key == "scale") return scale_value == "auto" ? scale_value : std::to_string(std::clamp(std::atoi(scale_value.c_str()), 1, 8));  // (9 and 10 of an older settings file read as 8)
         if (key == "volume") return volume_value;
         if (key == "system_language") {  // the language of Windows: "es" or "en"
@@ -2187,6 +2205,9 @@ int main(int argc, char** argv) {
         } else if (key == "monster_hp_pos") {
             monster_hp_pos = value;
             g_cursor.monster_hp_pos.store(pos_index(value));
+        } else if (key == "monster_size") {
+            monster_size = value == "on";
+            g_cursor.monster_size.store(monster_size);
         } else if (key == "monster_hp_percent") {
             monster_hp_percent = value == "on";
             g_cursor.monster_hp_percent.store(monster_hp_percent);

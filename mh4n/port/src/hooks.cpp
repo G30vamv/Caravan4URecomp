@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <unordered_map>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cctype>
 #include <cmath>
@@ -2913,6 +2914,10 @@ void UpdateGameState(RCtx* ctx) {
 // the hunter's feet. A turn by hand (the drag, the C-stick, the D-pad) stops the following for a moment. With no
 // monster to follow (another area, too far, a cart to camp) it stays on and waits, as the MHGU port's lock-on.
 GameAddr SENEMY{0x00f32004};         // sEnemy*: 32 monster slots at +0x18 (0x0068fb9c)
+// 16 bytes a monster kind: the species' size in cm and the ratios its small, silver and gold crowns start at (0x0068877c)
+GameAddr MONSTER_SIZES{0x00f32008};
+constexpr u32 MONSTER_SIZE_KINDS = 0x7c;
+constexpr u32 INFO_SCALE = 0x1bc;    // the monster's size, 1.0 the species' own (f32; 0x006aaa74 records it)
 
 constexpr u32 ENEMY_SLOTS = 0x18, ENEMY_SLOT_COUNT = 32;
 constexpr u32 EM_INFO = 0xe28;             // monster: its status block
@@ -3281,6 +3286,17 @@ void GiveStep(RCtx* ctx) {
 
 bool hit_hook_set = false;  // the library has the hit's hook point (damage_mult acts there)
 
+/// The size and crown the guild card would give this monster (read only).
+MonsterHp::SizeAndCrown MonsterSize(RCtx* ctx, u32 info, u32 kind) {
+    const u32 row = MonsterHp::RecordKind(kind);
+    if (row >= MONSTER_SIZE_KINDS) {
+        return {};
+    }
+    const auto number = [ctx](u32 address) { return std::bit_cast<float>(rd32(ctx, address)); };
+    const u32 at = MONSTER_SIZES + 16 * row;
+    return MonsterHp::SizeOf(number(at), number(at + 4), number(at + 8), number(at + 12), number(info + INFO_SCALE));
+}
+
 void MonsterLifeStep(RCtx* ctx) {
     if (!MonsterHp::Enabled().load(std::memory_order_relaxed) && options.damage_mult <= 1.0f) {
         return;
@@ -3304,6 +3320,17 @@ void MonsterLifeStep(RCtx* ctx) {
             sample.hp = static_cast<std::int32_t>(rd32(ctx, info + INFO_HP));
             sample.max = static_cast<std::int32_t>(rd32(ctx, info + INFO_HP_MAX));
             sample.dead = state == 0xb || state == 0xe || (state == 0xc && rd8(ctx, info + INFO_STATE + 1) == 0xff);
+            const MonsterHp::SizeAndCrown size = MonsterSize(ctx, info, sample.kind);
+            sample.size_cm = size.cm;
+            sample.crown = size.crown;
+            // (once a monster, to compare with the guild card)
+            static std::vector<std::pair<u32, u32>> seen;
+            const std::pair<u32, u32> who{monster, sample.kind};
+            if (std::find(seen.begin(), seen.end(), who) == seen.end() && seen.size() < 200 && sample.max > 0) {
+                seen.push_back(who);
+                LogInfo("size: monster {} at {:08X}: scale {:.4f}, {:.1f} cm, crown {}", sample.kind, monster,
+                        std::bit_cast<float>(rd32(ctx, info + INFO_SCALE)), size.cm, size.crown);
+            }
             samples.push_back(sample);
             monsters.push_back({monster, sample.kind, sample.hp, sample.max});
             infos.push_back(info);

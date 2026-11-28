@@ -100,6 +100,7 @@
 0x00ab8b9c FN_REWARD_TAKEN                      # hooks.cpp
 0x00ab4b10 FN_REWARDS_EMPTY                     # hooks.cpp
 0x00f32004 SENEMY                               # hooks.cpp
+0x00f32008 MONSTER_SIZES                        # hooks.cpp
 0x00f3a020 MONSTER_TABLE                        # hooks.cpp
 0x0109a19c LOBBY_MESSAGES                       # hooks.cpp
 0x00ed9058 BOARD_LAYOUT                         # hooks.cpp

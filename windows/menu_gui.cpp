@@ -495,7 +495,8 @@ private:
         for (const HudBar& bar : view.bars) {
             const float frac = std::clamp(static_cast<float>(bar.hp) / static_cast<float>(std::max(1, bar.max)), 0.0f, 1.0f);
             const float trail = trails_[bar.id];
-            const Rect plate = {px0, y, px0 + pw, y + row_h};
+            const float height = bar.size_text.empty() ? row_h : row_h + 20.0f * bu;  // a line more for the size and crown
+            const Rect plate = {px0, y, px0 + pw, y + height};
             p.GradV(plate, C(kPanelTop, 0.88f), C(kPanelBottom, 0.9f));
             p.Frame(plate, 6.0f * bu, C(kGold, 0.9f), 1.6f * bu);
             p.Frame(Shrink(plate, 4 * bu, 4 * bu), 4.0f * bu, C(kBlueDeep, 0.8f), 1.0f);
@@ -524,7 +525,23 @@ private:
                 std::snprintf(pc, sizeof pc, "%d%%", static_cast<int>(frac * 100.0f + 0.5f));
                 p.Write(font_, 12.0f * bu, (well.x0 + well.x1) / 2, (well.y0 + well.y1) / 2, Align::Center, C(kCream), pc);
             }
-            y += row_h + 8.0f * bu;
+            if (!bar.size_text.empty()) {  // the size, and at the right the crown it would give, drawn as a shape
+                const float sy = plate.y0 + 68.0f * bu;
+                p.Write(font_, 14.0f * bu, plate.x0 + 16 * bu, sy, Align::Left, C(kCream, 0.85f), bar.size_text.c_str());
+                if (!bar.crown_text.empty()) {
+                    const std::uint32_t metal = bar.crown_silver ? 0xD8DEE6 : kGold;
+                    const float right = plate.x1 - 16 * bu;
+                    p.Write(font_, 14.0f * bu, right, sy, Align::Right, C(metal), bar.crown_text.c_str());
+                    const float words = font_->CalcTextSizeA(14.0f * bu, FLT_MAX, 0.0f, bar.crown_text.c_str()).x;
+                    const float cw = 18.0f * bu, ch = 12.0f * bu, cx0 = right - words - 6.0f * bu - cw, cy0 = sy - ch / 2;
+                    const auto at = [&](float fx, float fy) { return ImVec2(cx0 + cw * fx, cy0 + ch * fy); };
+                    p.dl->AddTriangleFilled(at(0.0f, 0.0f), at(0.34f, 0.68f), at(0.0f, 0.68f), C(metal));
+                    p.dl->AddTriangleFilled(at(0.5f, 0.0f), at(0.82f, 0.68f), at(0.18f, 0.68f), C(metal));
+                    p.dl->AddTriangleFilled(at(1.0f, 0.0f), at(1.0f, 0.68f), at(0.66f, 0.68f), C(metal));
+                    p.dl->AddRectFilled(at(0.0f, 0.66f), at(1.0f, 1.0f), C(metal));
+                }
+            }
+            y += height + 8.0f * bu;
         }
         if (view.meter.show) {  // the damage meter: three columns under the life plate (or at the top when only the meter is on)
             const float mh = 44.0f * bu;

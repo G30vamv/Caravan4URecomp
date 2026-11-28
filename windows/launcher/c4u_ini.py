@@ -24,7 +24,7 @@ _GROUPS = (
     ("Controls", ("kick", "target", "skip_end", "skip_end_hold", "skip_key", "skip_pad", "map_key", "map_pad", "circle_pad_pro", "mouse_camera",
                   "hid_pads", "hidhide_ask")),
     ("Online", ("nick", "join_address", "host_port", "lobby", "online_touch")),
-    ("Mods", ("monster_hp", "monster_hp_size", "monster_hp_pos", "monster_hp_percent", "damage_meter", "damage_mult", "qol_hold_gather", "qol_flex_cancel", "qol_sharpen_cancel",
+    ("Mods", ("monster_hp", "monster_hp_size", "monster_hp_pos", "monster_hp_percent", "monster_size", "damage_meter", "damage_mult", "qol_hold_gather", "qol_flex_cancel", "qol_sharpen_cancel",
               "qol_rewards_no_limit", "rewards_send_all", "key_quests", "invincible", "inf_items", "inf_sharpness", "hud_scale", "hud_parts", "hud_scale_clock", "hud_scale_bars", "hud_scale_sharpness",
               "hud_scale_party", "hud_scale_map", "hud_scale_target", "hud_scale_items")),
     ("Other", ("language", "discord_presence", "auto_backup", "trace_panels")),
