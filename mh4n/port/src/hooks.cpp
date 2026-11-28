@@ -2624,11 +2624,18 @@ void QolRewardsKeep(RCtx* ctx, u32 screen, u32 left, u32 part) {
 // full for them) it stays in Send to Item Box, as the game leaves it, so they can be seen and taken another way. The
 // same writes the game makes: the box and the save change exactly as with one A a reward. jM5557's "Send All Rewards To
 // Item Box (Hold X+Y)" code mod showed where this lives; this runs the game's own step instead.
+//
+// The same screen has two more lists with the same menu, kept in the quest's holder (QUEST_HOLDER) as {u16 item, s16
+// count}: state 3, 8 slots at +0xe2e6, and state 4, what the two Felyne comrades bring, 2 x 16 slots at +0xe386 (0x006b13c4
+// fills them). Their send step is the one above, but for two things: state 3 does not call 0x00ab8b9c, and neither asks
+// 0x00ab4b10 whether the list is empty (they look at their own slots).
 constexpr u32 REWARDS_SUBSTATE = 0x05;     // s8: 1 the menu, 2 Take Items, 3 Send to Item Box, 4 Sell Items & Exit
 constexpr u32 REWARDS_CURSOR = 0x06;       // s8: the menu's row
 constexpr u32 REWARDS_REDRAW = 0x09;       // u8: 1 the screen's parts are laid out again
 constexpr u32 REWARDS_LIST_MAIN = 0x4a, REWARDS_LIST_SECOND = 0x10a;  // 48 x {u16 item, s16 count}
 constexpr u32 REWARDS_SLOTS = 48;
+constexpr u32 HOLDER_LIST_OTHER = 0xe2e6, HOLDER_LIST_COMRADES = 0xe386;
+constexpr u32 OTHER_SLOTS = 8, COMRADE_SLOTS = 32;
 constexpr s8 REWARDS_SEND_TO_BOX = 3;
 // (the game's addresses through GameAddr, listed in config/port_addresses.txt: they map in the other versions too)
 const GameAddr& REWARDS_HUNTERS = SPLAYER;     // sPlayer*: FN_REWARDS_HAS_HUNTER(it) is 0 when there is nobody to give items to
@@ -2643,11 +2650,12 @@ GameAddr FN_REWARD_TAKEN{0x00ab8b9c};          // (screen, item)
 GameAddr FN_REWARDS_EMPTY{0x00ab4b10};         // (screen, 0 main / 1 second): 1 the list is empty
 constexpr u32 SOUND_REWARD_SENT = 0x1f;
 u32 rewards_sent_screen = 0;  // the screen whose Send to Item Box was handled (0: none since it was left)
+s8 rewards_sent_state = 0;    // and in which of its states
 
 void QolRewardsSendAll(RCtx* ctx) {
     const u32 screen = rd32(ctx, REWARDS_SCREEN);
     const s8 state = HeapPointer(screen) ? static_cast<s8>(rd8(ctx, screen + REWARDS_STATE)) : 0;
-    const s8 sub = (state == 1 || state == 2) ? static_cast<s8>(rd8(ctx, screen + REWARDS_SUBSTATE)) : 0;
+    const s8 sub = (state >= 1 && state <= 4) ? static_cast<s8>(rd8(ctx, screen + REWARDS_SUBSTATE)) : 0;
     if (options.trace_state) {  // (which of the screen's states a quest's end goes through)
         static s8 seen_state = 0, seen_sub = 0;
         const s8 any_sub = HeapPointer(screen) ? static_cast<s8>(rd8(ctx, screen + REWARDS_SUBSTATE)) : 0;
@@ -2660,18 +2668,28 @@ void QolRewardsSendAll(RCtx* ctx) {
         rewards_sent_screen = 0;  // (left: choosing it again runs again)
         return;
     }
-    if (!options.rewards_send_all || rewards_sent_screen == screen ||
+    if (!options.rewards_send_all || (rewards_sent_screen == screen && rewards_sent_state == state) ||
         CallGame(ctx, FN_REWARDS_HAS_HUNTER, {rd32(ctx, REWARDS_HUNTERS)}) == 0) {
         return;
     }
+    u32 list = screen + (state == 1 ? REWARDS_LIST_MAIN : REWARDS_LIST_SECOND);
+    u32 slots = REWARDS_SLOTS;
+    if (state >= 3) {
+        const u32 holder = rd32(ctx, QUEST_HOLDER);
+        if (!HeapPointer(holder)) {
+            return;
+        }
+        list = holder + (state == 3 ? HOLDER_LIST_OTHER : HOLDER_LIST_COMRADES);
+        slots = state == 3 ? OTHER_SLOTS : COMRADE_SLOTS;
+    }
     rewards_sent_screen = screen;
-    const u32 list = screen + (state == 1 ? REWARDS_LIST_MAIN : REWARDS_LIST_SECOND);
+    rewards_sent_state = state;
     // 0x00c1ea00's out* is a place in its caller's frame: a block below the guest's stack, the pointer put back after
     const u32 sp = ctx->r[13];
     const u32 out = (sp - 0x200) & ~7u;
     ctx->r[13] = out;
     int sent = 0, kept = 0, special = 0;
-    for (u32 i = 0; i < REWARDS_SLOTS; ++i) {
+    for (u32 i = 0; i < slots; ++i) {
         const u32 slot = list + 4 * i;
         const u16 item = rd16(ctx, slot);
         if (item == 0) {
@@ -2689,7 +2707,9 @@ void QolRewardsSendAll(RCtx* ctx) {
             ++kept;
             continue;
         }
-        CallGame(ctx, FN_REWARD_TAKEN, {screen, item});
+        if (state != 3) {
+            CallGame(ctx, FN_REWARD_TAKEN, {screen, item});
+        }
         const s16 count = static_cast<s16>(rd16(ctx, slot + 2));
         const u32 left =
             CallGame(ctx, FN_BOX_ADD, {rd32(ctx, ITEM_BOX_OWNER), item, static_cast<u32>(static_cast<s32>(count)), out});
@@ -2706,14 +2726,22 @@ void QolRewardsSendAll(RCtx* ctx) {
     if (sent + special > 0) {
         CallGame(ctx, FN_PLAY_SOUND, {rd32(ctx, SOUND_MANAGER), SOUND_REWARD_SENT});
     }
-    const bool empty = CallGame(ctx, FN_REWARDS_EMPTY, {screen, state == 1 ? 0u : 1u}) != 0;
+    bool empty = true;
+    if (state <= 2) {
+        empty = CallGame(ctx, FN_REWARDS_EMPTY, {screen, state == 1 ? 0u : 1u}) != 0;
+    } else {
+        for (u32 i = 0; i < slots && empty; ++i) {
+            empty = rd16(ctx, list + 4 * i) == 0;
+        }
+    }
     if (empty) {
         wr8(ctx, screen + REWARDS_SUBSTATE, 1);
         wr8(ctx, screen + REWARDS_CURSOR, 2);
     }
     wr8(ctx, screen + REWARDS_REDRAW, 1);
+    static constexpr const char* names[] = {"main", "second", "third", "comrades'"};
     LogInfo("qol: Send to Item Box sent {} rewards at once ({} handled by the game's own step), {} left in the {} list{}",
-            sent, special, kept, state == 1 ? "main" : "second", empty ? ": back to the menu" : "");
+            sent, special, kept, names[state - 1], empty ? ": back to the menu" : "");
 }
 
 std::string FormatGameState(const GameState& s) {

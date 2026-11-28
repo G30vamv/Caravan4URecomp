@@ -964,7 +964,7 @@ private:
             {"qol_flex_cancel", "After a potion or a ration, moving, rolling or any other action ends the flex at once. What you drank still works; standing still, the flex plays whole."},
             {"qol_sharpen_cancel", "B while sharpening rolls out of it, as in later Monster Hunter games."},
             {"qol_rewards_no_limit", "The rewards screen after a quest no longer counts down: take your time choosing."},
-            {"rewards_send_all", "Choosing Send to Item Box on the rewards screen sends every reward that fits at once."},
+            {"rewards_send_all", "Choosing Send to Item Box on the rewards screen, or for what the Felyne comrades bring, sends everything that fits at once."},
             {"key_quests", "The quest boards mark each star's key quests with a diamond: empty and red while to be done, filled and green once cleared."},
             {"antialiasing", "The game's own anti-aliasing, which smooths the edges. Off saves its pass; at a high internal resolution the edges stay fine."},
             {"bloom", "The glow over the bright parts of the picture. Off: sharper, with more contrast, and a little faster."},

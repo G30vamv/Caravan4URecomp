@@ -58,7 +58,7 @@ inline std::string Tr(const std::string& en) {
         {"Send all the rewards to the box (comfort)", "Enviar todas las recompensas al baúl (comodidad)"},
         {"Mark the key quests (comfort)", "Marcar las misiones clave (comodidad)"},
         {"The quest boards mark each star's key quests with a diamond: empty and red while to be done, filled and green once cleared.", "Los tablones marcan con un rombo las misiones clave de cada nivel: vacío y rojo si falta, relleno y verde si ya está completada."},
-        {"Choosing Send to Item Box on the rewards screen sends every reward that fits at once.", "Elegir Enviar al baúl en la pantalla de recompensas envía de una vez todas las que quepan."},
+        {"Choosing Send to Item Box on the rewards screen, or for what the Felyne comrades bring, sends everything that fits at once.", "Elegir Enviar al baúl en la pantalla de recompensas, o con lo que traen los camaradas Felyne, envía de una vez todo lo que quepa."},
         {"Anti-aliasing", "Suavizado de bordes"},
         {"The game's own anti-aliasing, which smooths the edges. Off saves its pass; at a high internal resolution the edges stay fine.", "El suavizado de bordes del propio juego. Desactivado ahorra su pasada; con una resolución interna alta los bordes se ven bien."},
         {"Bloom", "Resplandor (bloom)"},
