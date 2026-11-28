@@ -236,7 +236,7 @@ struct Options {
     bool inf_sharpness = false;
     // trace_hits (a probe for a test hunt): each hit and each step of a monster's damage in the log
     bool trace_hits = false;
-    // damage_mult: every drop of a large monster's life is multiplied (a cheat: it writes the monster's life, so it can break an online hunt)
+    // damage_mult: this hunter's own hits on large monsters multiplied (a cheat: it writes the monster's data, so it can break an online hunt)
     float damage_mult = 1.0f;
     float hud_scale = 100.0f;
     float hud_part_scale[HUD_PART_COUNT] = {100, 100, 100, 100, 100, 100, 100};
@@ -3279,6 +3279,8 @@ void GiveStep(RCtx* ctx) {
     while (give_answers.size() > 16) give_answers.pop_front();
 }
 
+bool hit_hook_set = false;  // the library has the hit's hook point (damage_mult acts there)
+
 void MonsterLifeStep(RCtx* ctx) {
     if (!MonsterHp::Enabled().load(std::memory_order_relaxed) && options.damage_mult <= 1.0f) {
         return;
@@ -3309,7 +3311,8 @@ void MonsterLifeStep(RCtx* ctx) {
     }
     static std::vector<Cheats::LifeChange> changes;
     changes.clear();
-    multiplier.Step(monsters, options.damage_mult, &changes);
+    // (with the hit's hook point the multiplier acts on this hunter's own hits, HitWorkedOut; without it, on any drop)
+    multiplier.Step(monsters, hit_hook_set ? 1.0f : options.damage_mult, &changes);
     // (to tell whether the multiplier holds, as in an online hunt: a hit it adds to, or a life that goes back up)
     static int damage_lines = 0;
     for (const Cheats::LifeChange& c : changes) {
@@ -3717,8 +3720,31 @@ s32 PendingDamage(RCtx* ctx, u32 data) {
     return sum;
 }
 
+/// Whether `target` is one of the large monsters of the game's enemy list (what damage_mult may write to).
+bool ListedLargeMonster(RCtx* ctx, u32 target) {
+    const u32 enemies = rd32(ctx, SENEMY);
+    if (!HeapPointer(enemies) || !HeapPointer(target)) {
+        return false;
+    }
+    for (u32 i = 0; i < ENEMY_SLOT_COUNT; ++i) {
+        if (rd32(ctx, enemies + ENEMY_SLOTS + 4 * i) == target) {
+            u32 info = 0;
+            return LargeMonster(ctx, target, &info);
+        }
+    }
+    return false;
+}
+
+// damage_mult at the hit: what this console's hunter's hit added to each part's waiting damage is added again, times
+// (the multiplier - 1), only on a large monster of the enemy list. Other hunters', the Palicoes' and the monsters' hits are
+// left as they are, and a monster dies the game's own way, from its waiting damage.
+constexpr u32 OWN_HIT_LINES = 4000;
+u32 own_hit_lines = 0;
+
 void HitWorkedOut(RCtx* ctx, RFunc original) {
-    if (!options.trace_hits || trace_hits_lines >= TRACE_HITS_LINES) {
+    const bool tracing = options.trace_hits && trace_hits_lines < TRACE_HITS_LINES;
+    const bool multiplying = options.damage_mult > 1.0f;
+    if (!tracing && !multiplying) {
         original(ctx);
         return;
     }
@@ -3729,11 +3755,42 @@ void HitWorkedOut(RCtx* ctx, RFunc original) {
         attacker = rd32(ctx, hit + (rd8(ctx, hit + HIT_ATTACKER_PICK) == 0 ? HIT_ATTACKER : HIT_ATTACKER_OTHER));
     }
     // (asked before the original runs: it changes the registers CallGame keeps)
-    const int local = HeapPointer(attacker) ? (CallGame(ctx, FN_IS_LOCAL, {attacker}) != 0 ? 1 : 0) : -1;
+    const int local = HeapPointer(attacker) && (tracing || kind == 1)
+                          ? (CallGame(ctx, FN_IS_LOCAL, {attacker}) != 0 ? 1 : 0)
+                          : -1;
+    const bool mine = multiplying && local == 1 && ListedLargeMonster(ctx, target);
     const u32 data = MonsterData(ctx, target);
+    std::int16_t parts[MONSTER_PARTS] = {};
+    for (u32 i = 0; data && i < MONSTER_PARTS; ++i) {
+        parts[i] = static_cast<std::int16_t>(rd16(ctx, data + MONSTER_DATA_PENDING + 2 * i));
+    }
     const s32 before = data ? PendingDamage(ctx, data) : 0;
     original(ctx);
-    // (the original has returned: only memory is read now)
+    // (the original has returned: only memory is read and written now)
+    if (mine && data) {
+        s32 dealt = 0, added = 0;
+        for (u32 i = 0; i < MONSTER_PARTS; ++i) {
+            const s32 now = static_cast<std::int16_t>(rd16(ctx, data + MONSTER_DATA_PENDING + 2 * i));
+            const s32 mine_part = now - parts[i];
+            if (mine_part <= 0) {
+                continue;
+            }
+            const s32 extra = static_cast<s32>(std::lround(mine_part * (static_cast<double>(options.damage_mult) - 1.0)));
+            const s32 written = std::min<s32>(now + extra, 32767);
+            wr16(ctx, data + MONSTER_DATA_PENDING + 2 * i, static_cast<u16>(written));
+            dealt += mine_part;
+            added += written - now;
+        }
+        if (dealt > 0 && own_hit_lines < OWN_HIT_LINES) {
+            ++own_hit_lines;
+            LogInfo("damage: frame {} my hit on monster {} at {:08X}: {} of damage, x{} added {} (life {})", frames,
+                    rd8(ctx, data + MONSTER_DATA_KIND), target, dealt, options.damage_mult, added,
+                    static_cast<s32>(rd32(ctx, data + MONSTER_DATA_LIFE)));
+        }
+    }
+    if (!tracing) {
+        return;
+    }
     ++trace_hits_lines;
     LogInfo("hit: frame {} kind {} attacker {:08X} {} target {:08X} monster {} life {} pending {} -> {}", frames, kind,
             attacker, local == 1 ? "mine" : local == 0 ? "another's" : "-", target,
@@ -4091,9 +4148,12 @@ std::vector<std::string> Install(const RCodeInfo& info) {
     }
     missing_hook_points = 0;
     panel_touch_allowed_return = PANEL_TOUCH_ALLOWED_RETURN;
+    hit_hook_set = false;
     for (const Hook& hook : HOOKS) {
         const u32 addr = HookAddress(info, hook);
-        if (!info.set_hook(addr, hook.fn)) {
+        const bool set = info.set_hook(addr, hook.fn);
+        hit_hook_set = hit_hook_set || (set && hook.fn == HitWorkedOut);
+        if (!set) {
             log.push_back(fmt::format("no hook point for {} at {:08X} (rebuild the code library)",
                                       hook.name, addr));
             ++missing_hook_points;
