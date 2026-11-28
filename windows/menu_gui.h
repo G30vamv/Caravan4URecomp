@@ -76,6 +76,8 @@ struct HudBar {
     std::string size_text;    // "1902.4 cm" ("": not shown)
     std::string crown_text;   // the crown's words ("": it has none)
     bool crown_silver = false;
+    std::string breaks_text;  // "Breaks 1/3" ("": not shown)
+    std::string zone_text;    // the zone hit last: how far to its flinch and its break
 };
 // The damage meter (the ini's damage_meter): what the monster being fought has taken, drawn under its life plate.
 struct HudMeter {

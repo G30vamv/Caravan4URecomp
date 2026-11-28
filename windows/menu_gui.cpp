@@ -495,7 +495,9 @@ private:
         for (const HudBar& bar : view.bars) {
             const float frac = std::clamp(static_cast<float>(bar.hp) / static_cast<float>(std::max(1, bar.max)), 0.0f, 1.0f);
             const float trail = trails_[bar.id];
-            const float height = bar.size_text.empty() ? row_h : row_h + 20.0f * bu;  // a line more for the size and crown
+            // a line more for the size and crown, and one for the breaks
+            const bool parts = !bar.breaks_text.empty() || !bar.zone_text.empty();
+            const float height = row_h + (bar.size_text.empty() ? 0.0f : 20.0f * bu) + (parts ? 20.0f * bu : 0.0f);
             const Rect plate = {px0, y, px0 + pw, y + height};
             p.GradV(plate, C(kPanelTop, 0.88f), C(kPanelBottom, 0.9f));
             p.Frame(plate, 6.0f * bu, C(kGold, 0.9f), 1.6f * bu);
@@ -540,6 +542,11 @@ private:
                     p.dl->AddTriangleFilled(at(1.0f, 0.0f), at(1.0f, 0.68f), at(0.66f, 0.68f), C(metal));
                     p.dl->AddRectFilled(at(0.0f, 0.66f), at(1.0f, 1.0f), C(metal));
                 }
+            }
+            if (parts) {
+                const float py = plate.y0 + (bar.size_text.empty() ? 68.0f : 88.0f) * bu;
+                p.Write(font_, 14.0f * bu, plate.x0 + 16 * bu, py, Align::Left, C(kCream, 0.85f), bar.breaks_text.c_str());
+                p.Write(font_, 14.0f * bu, plate.x1 - 16 * bu, py, Align::Right, C(kGold), bar.zone_text.c_str());
             }
             y += height + 8.0f * bu;
         }

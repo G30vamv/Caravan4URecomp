@@ -8,6 +8,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -15,6 +16,53 @@
 #include <vector>
 
 namespace Port::MonsterHp {
+
+// A monster's zones: each can be made to flinch again and again, and some can be broken.
+constexpr int PART_COUNT = 8;
+struct Part {
+    std::int16_t flinch_left = 0, flinch_full = 0;  // damage still to take before it flinches, and from a full start
+    std::int16_t break_left = 0, break_full = 0;    // the same for its next break (full <= 0: it does not break)
+    std::uint8_t broken = 0;                        // times it was broken
+    std::uint8_t breaks = 0;                        // times it can be broken
+};
+using Parts = std::array<Part, PART_COUNT>;
+
+struct BreakCount {
+    int done = 0, total = 0;
+};
+inline BreakCount CountBreaks(const Parts& parts) {
+    BreakCount out;
+    for (const Part& p : parts) {
+        if (p.break_full <= 0) continue;
+        out.total += p.breaks;
+        out.done += std::min(p.broken, p.breaks);
+    }
+    return out;
+}
+
+// The zone hit since the last frame: the one that took the most (a flinch or a break fills its count up again), or -1.
+inline int PartHit(const Parts& before, const Parts& now) {
+    int found = -1, most = 0;
+    for (int i = 0; i < PART_COUNT; ++i) {
+        const Part& a = before[i];
+        const Part& b = now[i];
+        const int flinch = b.flinch_left > a.flinch_left ? a.flinch_left : a.flinch_left - b.flinch_left;
+        const int breaking = b.broken > a.broken ? std::max<int>(a.break_left, 1)
+                             : b.break_left < a.break_left ? a.break_left - b.break_left : 0;
+        const int taken = std::max(flinch, breaking);
+        if (taken > most) {
+            most = taken;
+            found = i;
+        }
+    }
+    return found;
+}
+
+// How far a count has gone, 0..100 (-1: there is none).
+inline int PartPercent(std::int16_t left, std::int16_t full) {
+    if (full <= 0) return -1;
+    return std::clamp((full - std::max<int>(left, 0)) * 100 / full, 0, 100);
+}
 
 // What one frame's read of a monster gives.
 struct Sample {
@@ -25,6 +73,8 @@ struct Sample {
     bool dead = false;
     float size_cm = 0.0f;  // as the guild card would write it (0: the game gives it none)
     int crown = 0;         // CROWN_*
+    bool has_parts = false;
+    Parts parts{};
 };
 
 // The game's size crowns (what 0x0068877c answers).
@@ -76,6 +126,9 @@ struct Entry {
     bool dead = false;
     float size_cm = 0.0f;
     int crown = CROWN_NONE;
+    bool has_parts = false;
+    Parts parts{};
+    int last_part = -1;       // the zone hit last (-1: none yet)
     double hit_at = 0.0;      // when its life last went down (seconds, steady clock; 0: never)
     double dead_at = 0.0;     // when it was first seen dead
     int order = 0;            // 1, 2, ... in the order the monsters were first seen
@@ -113,6 +166,12 @@ inline double Now() {
 inline std::atomic<bool>& Enabled() {
     static std::atomic<bool> enabled{false};
     return enabled;
+}
+
+// Off unless the shell's monster_parts is on: the zones' tables are then not followed at all.
+inline std::atomic<bool>& PartsWanted() {
+    static std::atomic<bool> wanted{false};
+    return wanted;
 }
 
 // The monsters of this frame (all of them: the ones not in the list are gone).
@@ -153,6 +212,12 @@ inline void Poll(const std::vector<Sample>& samples) {
         e.dead = sample.dead;
         e.size_cm = sample.size_cm;
         e.crown = sample.crown;
+        if (e.has_parts && sample.has_parts) {
+            const int hit = PartHit(e.parts, sample.parts);
+            if (hit >= 0) e.last_part = hit;
+        }
+        e.has_parts = sample.has_parts;
+        e.parts = sample.parts;
         // a monster that fell leaves the panel a few seconds later
         if (e.dead && now - e.dead_at > 6.0) continue;
         next.push_back(e);

@@ -994,6 +994,7 @@ private:
             {"monster_hp_size", "The size of the monster's life plate, in percent of its normal size (50 to 200)."},
             {"monster_hp_pos", "Where the monster's life plate (and the damage meter under it) goes: top right, top left or top middle."},
             {"monster_hp_percent", "Writes the percent of life left over the bar of the monster's plate."},
+            {"monster_parts", "Under the monster's life bar: the breaks done, and how close the zone you hit last is to flinching and breaking. It only reads the game memory, so it is fine online."},
             {"monster_size", "Under the monster's life bar: its size and the crown it would give on the guild card. It only reads the game memory, so it is fine online."},
             {"damage_meter", "A mod of this program: under the monster's life plate it shows the damage the monster has taken (total, damage a second over the last 10 seconds, and the last hit). It counts every drop of the monster's life, whoever dealt it, so online it also counts the other hunters. It only reads the game memory, so it is fine online."},
             {"damage_mult", "A cheat: the damage of your own hits on large monsters is multiplied (1x is off). It changes the game's memory: it can break an online hunt or a save. Use it at your own risk."},
@@ -1419,6 +1420,7 @@ private:
         items.push_back(Choice("   Life bar position", "monster_hp_pos", {"right", "left", "middle"}));
         items.push_back(Choice("   Percent of life on the bar", "monster_hp_percent", {"off", "on"}));
         items.push_back(Choice("   Size and crown", "monster_size", {"off", "on"}));
+        items.push_back(Choice("   Part breaks", "monster_parts", {"off", "on"}));
         items.push_back(Choice("Damage meter (mod)", "damage_meter", {"off", "on"}));
         items.push_back(Info("Cheats: they change the game's memory. They can break an online hunt or your save: use them at your own risk.", 2));
         items.push_back(Choice("Invincible (cheat)", "invincible", {"off", "on"}));

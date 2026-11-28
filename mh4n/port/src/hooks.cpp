@@ -2918,6 +2918,13 @@ GameAddr SENEMY{0x00f32004};         // sEnemy*: 32 monster slots at +0x18 (0x00
 GameAddr MONSTER_SIZES{0x00f32008};
 constexpr u32 MONSTER_SIZE_KINDS = 0x7c;
 constexpr u32 INFO_SCALE = 0x1bc;    // the monster's size, 1.0 the species' own (f32; 0x006aaa74 records it)
+// the monster's 8 zones, 6 bytes each (0x00937024 sets them, 0x009200cc takes from them): +0 flinches, +1 breaks,
+// +2 s16 left to the next flinch, +4 s16 left to the next break
+constexpr u32 INFO_PARTS = 0x42e;
+constexpr u32 INFO_PARTS_OVERRIDE = 0x580;  // another table of breaks for this monster, or 0 (0x00938604)
+constexpr u32 INFO_SCALER = 0x416;          // u8: the quest's row of the multipliers (0x0092c7e4)
+// the quest's multipliers, 32 bytes a row, the one for the zones at +0xc (f32)
+GameAddr MONSTER_SCALERS{0x00f3c960};
 
 constexpr u32 ENEMY_SLOTS = 0x18, ENEMY_SLOT_COUNT = 32;
 constexpr u32 EM_INFO = 0xe28;             // monster: its status block
@@ -3286,6 +3293,86 @@ void GiveStep(RCtx* ctx) {
 
 bool hit_hook_set = false;  // the library has the hit's hook point (damage_mult acts there)
 
+/// This monster's zones, from its status block and its row of the monster table (read only). The table's rows are 10 bytes a
+/// zone: u16 what makes it flinch, u16 the times it can break, and at +6 s16 what a break takes.
+bool MonsterParts(RCtx* ctx, u32 info, MonsterHp::Parts* out) {
+    const u32 table = rd32(ctx, MONSTER_TABLE);
+    const u32 entry = DataPointer(table) ? rd32(ctx, table + 4 * rd8(ctx, info + INFO_KIND)) : 0;
+    const u32 row = DataPointer(entry) ? rd32(ctx, entry) : 0;
+    const u32 own = DataPointer(row) ? rd32(ctx, row + 0xb4) : 0;
+    if (!DataPointer(own)) {
+        return false;
+    }
+    const u32 other = rd32(ctx, info + INFO_PARTS_OVERRIDE);
+    const u32 flinches = rd32(ctx, own + 4);
+    const u32 breaks_of = DataPointer(other) ? other + 100 : own;
+    const u32 breaks = rd32(ctx, breaks_of + 4);
+    if (!DataPointer(flinches & ~3u) || !DataPointer(breaks & ~3u)) {
+        return false;
+    }
+    float scale = 1.0f;
+    const u32 scalers = rd32(ctx, MONSTER_SCALERS);
+    if (DataPointer(scalers)) {
+        scale = std::bit_cast<float>(rd32(ctx, scalers + 0x20u * rd8(ctx, info + INFO_SCALER) + 0xc));
+    }
+    if (!(scale > 0.0f && scale < 100.0f)) {
+        return false;
+    }
+    const auto full = [scale](int value) {
+        return static_cast<std::int16_t>(std::clamp(static_cast<float>(value) * scale, -32768.0f, 32767.0f));
+    };
+    for (u32 i = 0; i < MonsterHp::PART_COUNT; ++i) {
+        MonsterHp::Part& p = (*out)[i];
+        const u32 state = info + INFO_PARTS + 6 * i;
+        p.broken = rd8(ctx, state + 1);
+        p.flinch_left = static_cast<std::int16_t>(rd16(ctx, state + 2));
+        p.break_left = static_cast<std::int16_t>(rd16(ctx, state + 4));
+        p.flinch_full = full(rd16(ctx, flinches + 10 * i));
+        p.breaks = static_cast<std::uint8_t>(std::min<u32>(rd16(ctx, breaks + 10 * i + 2), 15));
+        p.break_full = p.breaks == 0 ? 0 : full(static_cast<std::int16_t>(rd16(ctx, breaks + 10 * i + 6)));
+    }
+    return true;
+}
+
+/// Lines to check the zones against what is seen in a hunt: each monster's table once, and every break.
+void LogParts(u32 monster, u32 kind, const MonsterHp::Parts& parts) {
+    struct Seen {
+        u32 monster, kind;
+        std::array<std::uint8_t, MonsterHp::PART_COUNT> broken;
+    };
+    static std::vector<Seen> seen;
+    static int lines = 0;
+    if (lines >= 500) {
+        return;
+    }
+    auto known = std::find_if(seen.begin(), seen.end(), [&](const Seen& s) { return s.monster == monster && s.kind == kind; });
+    if (known == seen.end()) {
+        std::string text;
+        for (int i = 0; i < MonsterHp::PART_COUNT; ++i) {
+            const MonsterHp::Part& p = parts[i];
+            text += fmt::format(" [{}: flinch {}/{}, break {}/{}, broken {}/{}]", i, p.flinch_left, p.flinch_full, p.break_left,
+                                p.break_full, p.broken, p.breaks);
+        }
+        LogInfo("parts: monster {} at {:08X}:{}", kind, monster, text);
+        ++lines;
+        Seen s{monster, kind, {}};
+        for (int i = 0; i < MonsterHp::PART_COUNT; ++i) {
+            s.broken[i] = parts[i].broken;
+        }
+        if (seen.size() < 200) {
+            seen.push_back(s);
+        }
+        return;
+    }
+    for (int i = 0; i < MonsterHp::PART_COUNT; ++i) {
+        if (parts[i].broken > known->broken[i]) {
+            LogInfo("parts: monster {} at {:08X}: zone {} broken, {} of {}", kind, monster, i, parts[i].broken, parts[i].breaks);
+            ++lines;
+        }
+        known->broken[i] = parts[i].broken;
+    }
+}
+
 /// The size and crown the guild card would give this monster (read only).
 MonsterHp::SizeAndCrown MonsterSize(RCtx* ctx, u32 info, u32 kind) {
     const u32 row = MonsterHp::RecordKind(kind);
@@ -3330,6 +3417,10 @@ void MonsterLifeStep(RCtx* ctx) {
                 seen.push_back(who);
                 LogInfo("size: monster {} at {:08X}: scale {:.4f}, {:.1f} cm, crown {}", sample.kind, monster,
                         std::bit_cast<float>(rd32(ctx, info + INFO_SCALE)), size.cm, size.crown);
+            }
+            sample.has_parts = MonsterHp::PartsWanted().load(std::memory_order_relaxed) && MonsterParts(ctx, info, &sample.parts);
+            if (sample.has_parts && sample.max > 0) {
+                LogParts(monster, sample.kind, sample.parts);
             }
             samples.push_back(sample);
             monsters.push_back({monster, sample.kind, sample.hp, sample.max});
