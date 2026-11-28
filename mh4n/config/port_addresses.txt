@@ -101,6 +101,7 @@
 0x00ab4b10 FN_REWARDS_EMPTY                     # hooks.cpp
 0x00f32004 SENEMY                               # hooks.cpp
 0x00f3a020 MONSTER_TABLE                        # hooks.cpp
+0x0109a19c LOBBY_MESSAGES                       # hooks.cpp
 0x00ed9058 BOARD_LAYOUT                         # hooks.cpp
 0x00ed9e70 BOARD_TITLES                         # hooks.cpp
 0x006acf80 FN_QUEST_TEXT                        # hooks.cpp

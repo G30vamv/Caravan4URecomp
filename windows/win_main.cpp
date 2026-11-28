@@ -376,7 +376,9 @@ private:
             view.end_text = asked ? (es ? "Pedido: esperando a los demás" : "Asked: waiting for the others")
                                   : (es ? "Mantén " + buttons + " para terminar la espera" : "Hold " + buttons + " to end the wait");
         }
-        if (Port::Hooks::MapOpen()) {  // (the world map is open: the North button or N presses Solo / multiplayer)
+        // (the world map is open: the North button or N presses Solo / multiplayer. The game's button says so itself
+        // (hooks.cpp MapButtonStep); this plate only where its words could not be changed)
+        if (Port::Hooks::MapOpen() && !Port::Hooks::MapButtonLabelled()) {
             const bool es = hud_spanish.load();
             const int kind = g_pad_kind.load();
             const std::string north = kind == 2 ? std::string(1, char(1)) : std::string("Y");  // (character 1: the hint draws a triangle)
@@ -2671,7 +2673,11 @@ int main(int argc, char** argv) {
                     kind = (type == SDL_GAMEPAD_TYPE_PS4 || type == SDL_GAMEPAD_TYPE_PS5) ? 2 : 1;
                 }
                 SDL_free(ids);
+                if (kind == 0 && !hid_sent.empty()) {  // (a controller only the HID reader has)
+                    kind = hid_sent.begin()->second.vendor == 0x054c ? 2 : 1;
+                }
                 g_pad_kind.store(kind);
+                Port::Hooks::SetMapButtonPad(kind);
             }
         }
         if (map_tap_until != 0 && SDL_GetTicks() >= map_tap_until) {  // (the map button's tap ends)

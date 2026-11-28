@@ -807,6 +807,7 @@ void UpdateQuestOverlay(RCtx* ctx);
 void UpdateGameState(RCtx* ctx);
 void ItemBarStep(RCtx* ctx);
 void MonsterLifeStep(RCtx* ctx);
+void MapButtonStep(RCtx* ctx);  // (the world map button's words, below)
 std::atomic<bool> probe_window{false};
 void HunterProbe(RCtx* ctx);
 void HunterMods(RCtx* ctx);
@@ -866,6 +867,7 @@ void Frame(RCtx* ctx, RFunc original) {
     UpdateGameState(ctx);
     ItemBarStep(ctx);
     MonsterLifeStep(ctx);
+    MapButtonStep(ctx);
     if (options.probe_hunter) {
         HunterProbe(ctx);
     }
@@ -3759,6 +3761,93 @@ void MonsterDamageStep(RCtx* ctx, RFunc original) {
     }
 }
 
+// ── The world map's Solo / multiplayer button says how to press it ──
+//
+// The button is on the touch screen; with one screen the North button and N press it (the shell). Its words are row 164 of
+// the lobby's message file, which the game keeps loaded: [LOBBY_MESSAGES]+0x64 is the file ("lmd"), its rows at +0x1c, 12
+// bytes each {the UTF-16 text, its length, its length}. The game draws the bar from that text when the map opens, so the
+// words are changed in place, before: never longer than the game's own ("Solo/..." in every language, 16 letters at least),
+// and only where every step reads as expected. The text on screen only: the game's files and the saves stay as they are.
+GameAddr LOBBY_MESSAGES{0x0109a19c};  // the lobby message resource*
+constexpr u32 MESSAGES_FILE = 0x64, LMD_ROWS = 0x8, LMD_TEXTS = 0x1c, LMD_TEXT_RECORD = 12;
+constexpr u32 LMD_MAGIC = 0x00646d6c;  // "lmd"
+constexpr u32 MAP_BUTTON_ROW = 164;
+constexpr u32 MAP_BUTTON_LETTERS = 16;  // the longest words written: every language's own are as long or longer
+std::atomic<int> map_button_pad{0};     // SetMapButtonPad: 0 no controller, 1 an Xbox-like one, 2 a PlayStation one
+std::atomic<bool> map_button_said{false};  // MapButtonLabelled()
+bool map_button_logged = false;
+
+/// A pointer into the game's heaps (the application's, or either linear one).
+bool GameDataPointer(u32 p) {
+    return (p >= 0x08000000 && p < 0x10000000) || (p >= 0x14000000 && p < 0x1c000000) ||
+           (p >= 0x30000000 && p < 0x40000000);
+}
+
+/// The button's text in the loaded message file and its room in letters, or 0.
+u32 MapButtonText(RCtx* ctx, u32* room) {
+    const u32 resource = rd32(ctx, LOBBY_MESSAGES);
+    if (!GameDataPointer(resource) || (resource & 3) != 0) {
+        return 0;
+    }
+    const u32 file = rd32(ctx, resource + MESSAGES_FILE);
+    if (!GameDataPointer(file) || (file & 3) != 0 || rd32(ctx, file) != LMD_MAGIC ||
+        rd32(ctx, file + LMD_ROWS) <= MAP_BUTTON_ROW) {
+        return 0;
+    }
+    const u32 rows = rd32(ctx, file + LMD_TEXTS);
+    if (!GameDataPointer(rows) || (rows & 3) != 0) {
+        return 0;
+    }
+    const u32 record = rows + LMD_TEXT_RECORD * MAP_BUTTON_ROW;
+    const u32 text = rd32(ctx, record);
+    *room = rd32(ctx, record + 4);
+    if (!GameDataPointer(text) || (text & 1) != 0 || *room < MAP_BUTTON_LETTERS || *room > 40) {
+        return 0;
+    }
+    static constexpr char start[] = "Solo/";
+    for (u32 i = 0; start[i] != 0; ++i) {
+        if (rd16(ctx, text + 2 * i) != static_cast<u16>(start[i])) {
+            return 0;
+        }
+    }
+    return text;
+}
+
+/// Once a frame: the button's words, for the controller there is now.
+void MapButtonStep(RCtx* ctx) {
+    u32 room = 0;
+    const u32 text = MapButtonText(ctx, &room);
+    if (text == 0) {
+        map_button_said.store(false, std::memory_order_relaxed);
+        return;
+    }
+    // (Spanish writes "multijugador" small; the other languages "Multi...", and so do the words here)
+    const bool spanish = rd16(ctx, text + 10) == u'm';
+    const int pad = map_button_pad.load(std::memory_order_relaxed);
+    std::u16string words = spanish ? u"Solo/multi " : u"Solo/Multi ";
+    if (pad == 0) {
+        words += u"(N)";
+    } else {
+        words += pad == 2 ? u"\u25b3" : u"Y";  // (the game's font has the triangle)
+        words += spanish ? u" o N" : u" / N";
+    }
+    bool same = true;
+    for (u32 i = 0; i <= words.size() && same; ++i) {
+        same = rd16(ctx, text + 2 * i) == (i < words.size() ? static_cast<u16>(words[i]) : 0);
+    }
+    if (!same) {
+        for (u32 i = 0; i <= words.size(); ++i) {
+            wr16(ctx, text + 2 * i, i < words.size() ? static_cast<u16>(words[i]) : 0);
+        }
+        if (!map_button_logged) {
+            map_button_logged = true;
+            LogInfo("map button: its words now say how to press it (controller kind {}, {})", pad,
+                    spanish ? "Spanish" : "another language");
+        }
+    }
+    map_button_said.store(true, std::memory_order_relaxed);
+}
+
 struct Hook {
     u32 addr;          // USA v1.3.0's (config/hooks.txt)
     const char* name;  // as in config/hooks.txt
@@ -4052,6 +4141,14 @@ void SetHostSkip(bool down) {
 
 bool MapOpen() {
     return OneScreen::MapOpen();
+}
+
+void SetMapButtonPad(int kind) {
+    map_button_pad.store(kind, std::memory_order_relaxed);
+}
+
+bool MapButtonLabelled() {
+    return map_button_said.load(std::memory_order_relaxed);
 }
 
 bool MapTapAvailable() {
