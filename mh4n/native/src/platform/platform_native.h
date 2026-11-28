@@ -144,6 +144,7 @@ private:
     };
     void SendEndSkipPresence();
     std::map<std::array<std::uint8_t, 6>, Peer> peers_;
+    std::string end_skip_logged_;  // the last answer of EndSkipAgreed that was logged, while this player asks
     std::uint64_t wifi_listener_ = 0;
     std::atomic<bool> stop_presence_{false};
     std::thread presence_;

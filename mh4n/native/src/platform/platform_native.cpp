@@ -47,6 +47,13 @@ namespace {
 
 constexpr const char* kLog = "Platform";
 
+// a console's address, for the log
+std::string ConsoleText(const std::array<std::uint8_t, 6>& mac) {
+    char text[18];
+    std::snprintf(text, sizeof text, "%02X:%02X:%02X:%02X:%02X:%02X", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+    return text;
+}
+
 MH4N_OPTION("runner", "--set", "MS|fN:KEY=VALUE",
             "at that game time (ms) or game frame (fN), change one of the hooks' options that can change "
             "while the game runs, e.g. 0:fps=120 or f600:fps=60 (repeatable)");
@@ -212,10 +219,27 @@ NativePlatform::NativePlatform(Runtime& runtime, std::string user_dir,
             std::memcmp(packet.data.data(), "ESKP", 4) != 0 || packet.data[4] != 1) {
             return;
         }
-        std::lock_guard lock(mutex_);
-        Peer& peer = peers_[packet.transmitter];
-        peer.heard = std::chrono::steady_clock::now();
-        peer.vote = (packet.data[8] & 1) != 0;
+        const bool vote = (packet.data[8] & 1) != 0;
+        const auto now = std::chrono::steady_clock::now();
+        std::string news;  // (only what changes is logged: these arrive several times a second)
+        {
+            std::lock_guard lock(mutex_);
+            const bool known = peers_.count(packet.transmitter) != 0;
+            Peer& peer = peers_[packet.transmitter];
+            if (!known) {
+                news = vote ? "heard for the first time, asking to end the wait" : "heard for the first time";
+            } else if (peer.vote != vote) {
+                news = vote ? "now asks to end the wait" : "no longer asks to end the wait";
+            } else if (now - peer.heard >= std::chrono::seconds(3)) {
+                news = "heard again after " +
+                       std::to_string(std::chrono::duration_cast<std::chrono::seconds>(now - peer.heard).count()) + " s of silence";
+            }
+            peer.heard = now;
+            peer.vote = vote;
+        }
+        if (!news.empty()) {
+            MH4N_LOG(Info, kLog, "end skip: port console {} {}", ConsoleText(packet.transmitter), news);
+        }
     });
     presence_ = std::thread([this] {
         while (!stop_presence_.load()) {
@@ -355,12 +379,28 @@ void NativePlatform::SendEndSkipPresence() {
 }
 
 void NativePlatform::VoteEndSkip(bool vote) {
+    std::string news;
     {
         std::lock_guard lock(mutex_);
+        if (end_skip_vote_ != vote) {
+            end_skip_logged_.clear();
+            news = vote ? "this player asks to end the wait" : "this player's request ended";
+            const auto now = std::chrono::steady_clock::now();
+            for (const auto& [mac, peer] : peers_) {
+                news += "; " + ConsoleText(mac) + (peer.vote ? " asking" : " not asking") + ", heard " +
+                        std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(now - peer.heard).count()) + " ms ago";
+            }
+            if (peers_.empty()) {
+                news += "; no other port console was ever heard";
+            }
+        }
         if (end_skip_vote_ && !vote) {  // (the wait ends the moment the last console asks: the others must still hear)
             vote_linger_ = std::chrono::steady_clock::now() + std::chrono::seconds(2);
         }
         end_skip_vote_ = vote;
+    }
+    if (!news.empty()) {
+        MH4N_LOG(Info, kLog, "end skip: {}", news);
     }
     SendEndSkipPresence();  // (at once: the presence thread only tells it a few times a second)
 }
@@ -368,17 +408,37 @@ void NativePlatform::VoteEndSkip(bool vote) {
 bool NativePlatform::EndSkipAgreed() {
     // This console's say-so is everyone's when no other port console is heard; otherwise every one heard in the
     // last 3 s (a console that is gone is not waited for) must ask too.
-    std::lock_guard lock(mutex_);
-    if (!end_skip_vote_) {
-        return false;
-    }
-    const auto now = std::chrono::steady_clock::now();
-    for (const auto& [mac, peer] : peers_) {
-        if (now - peer.heard < std::chrono::seconds(3) && !peer.vote) {
+    std::string answer;
+    bool agreed = true;
+    {
+        std::lock_guard lock(mutex_);
+        if (!end_skip_vote_) {
             return false;
         }
+        const auto now = std::chrono::steady_clock::now();
+        std::string pending;
+        int heard = 0, silent = 0;
+        for (const auto& [mac, peer] : peers_) {
+            if (now - peer.heard >= std::chrono::seconds(3)) {
+                ++silent;
+                continue;
+            }
+            ++heard;
+            if (!peer.vote) {
+                pending += " " + ConsoleText(mac);
+            }
+        }
+        agreed = pending.empty();
+        answer = !agreed ? "waiting for" + pending
+                         : "agreed: " + std::to_string(heard) + " other port console(s) heard in the last 3 s, all asking; " +
+                               std::to_string(silent) + " silent for longer and not counted";
+        if (answer == end_skip_logged_) {
+            return agreed;
+        }
+        end_skip_logged_ = answer;
     }
-    return true;
+    MH4N_LOG(Info, kLog, "end skip: {}", answer);
+    return agreed;
 }
 
 std::uint32_t NativePlatform::TopScreenRows() const {

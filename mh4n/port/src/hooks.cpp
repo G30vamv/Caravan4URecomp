@@ -3291,7 +3291,24 @@ void MonsterLifeStep(RCtx* ctx) {
             infos.push_back(info);
         }
     }
-    multiplier.Step(monsters, options.damage_mult);
+    static std::vector<Cheats::LifeChange> changes;
+    changes.clear();
+    multiplier.Step(monsters, options.damage_mult, &changes);
+    // (to tell whether the multiplier holds, as in an online hunt: a hit it adds to, or a life that goes back up)
+    static int damage_lines = 0;
+    for (const Cheats::LifeChange& c : changes) {
+        if (damage_lines >= 4000) break;
+        ++damage_lines;
+        if (c.game < c.before) {
+            LogInfo("damage: frame {} monster {} at {:08X}: the game took {} ({} -> {}), x{} took {} more: {} of {} left", frames,
+                    c.kind, c.actor, c.before - c.game, c.before, c.game, options.damage_mult, c.game - c.written, c.written,
+                    c.largest);
+        } else {
+            LogInfo("damage: frame {} monster {} at {:08X}: its life went UP, {} -> {} of {} (not written by this cheat)", frames,
+                    c.kind, c.actor, c.before, c.game, c.largest);
+        }
+        if (damage_lines == 4000) LogInfo("damage: no more of these lines in this run");
+    }
     for (std::size_t i = 0; i < samples.size(); ++i) {
         if (monsters[i].life != samples[i].hp) {
             wr32(ctx, infos[i] + INFO_HP, static_cast<u32>(monsters[i].life));
