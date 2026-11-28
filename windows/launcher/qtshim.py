@@ -675,6 +675,9 @@ class OptionMenu(QComboBox):
         if i >= 0:
             self.setCurrentIndex(i)
 
+    def wheelEvent(self, event):
+        event.ignore()  # the wheel scrolls the page: passing over a list must not change (and save) its value
+
     def paintEvent(self, event):
         super().paintEvent(event)
         p = QPainter(self)
@@ -704,6 +707,9 @@ class Slider(QSlider):
         self._quiet = True
         self.setValue(int(round(value)))
         self._quiet = False
+
+    def wheelEvent(self, event):
+        event.ignore()  # the wheel scrolls the page: passing over a slider must not change (and save) its value
 
 
 class ProgressBar(QWidget):

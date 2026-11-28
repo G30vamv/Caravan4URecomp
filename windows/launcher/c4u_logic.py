@@ -284,12 +284,23 @@ class C4ULogic:
         fallback = os.path.join(user, "sdmc")
         return (data or fallback, ext or data or fallback)
 
+    def backups_dir(self, ini_values):
+        """Where the game keeps the backups: `backup_dir` of the ini when it is set (a relative one counts from the program's folder,
+        where the game runs), else <user>\\backups."""
+        path = ini_values.get("backup_dir", "")
+        if path:
+            return os.path.normpath(os.path.join(self.base_dir, path))
+        return os.path.join(self.user_dir(ini_values), "backups")
+
     def open_folder(self, path):
+        """Shows the folder in the file explorer; False when it is not there (or Windows could not open it)."""
         try:
             if os.path.isdir(path):
                 os.startfile(path)  # noqa: S606 - Windows only, like the whole launcher
+                return True
         except (OSError, AttributeError):
             pass
+        return False
 
     def tail_log(self, lines=60):
         """The last lines of the game's log, or ''."""
@@ -304,8 +315,8 @@ class C4ULogic:
             return ""
 
     def saves_backups(self, ini_values):
-        """[(name, mtime)] of the automatic backups of the saves, newest first."""
-        root = os.path.join(self.user_dir(ini_values), "backups")
+        """[(name, mtime)] of the backups of the saves (the automatic ones and the player's), newest first."""
+        root = self.backups_dir(ini_values)
         out = []
         try:
             for e in os.scandir(root):
