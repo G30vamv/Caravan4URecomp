@@ -2310,7 +2310,7 @@ int main(int argc, char** argv) {
                 } else {
                     files = std::to_string(set.files.size());
                 }
-                out += std::to_string(i) + "|" + (set.hunter ? "hunter" : "extra") + "|" + saveimport::WhyNot(user_path(), set) + "|" +
+                out += std::to_string(i) + "|" + set.Kind() + "|" + saveimport::WhyNot(user_path(), set) + "|" +
                        FileDay(set.newest) + "|" + files + "|" + u8p::Utf8(set.dir) + "\n";
             }
             return out;

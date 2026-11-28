@@ -81,7 +81,7 @@ inline int ImportScan(const fs::path& user, const fs::path& from) {
         } else {
             files = std::to_string(set.files.size());
         }
-        Line(std::string("set|") + (set.hunter ? "hunter" : "extra") + "|" + saveimport::WhyNot(user, set) + "|" + Day(set.newest) + "|" + files + "|" +
+        Line(std::string("set|") + set.Kind() + "|" + saveimport::WhyNot(user, set) + "|" + Day(set.newest) + "|" + files + "|" +
              u8p::Utf8(set.dir));
     }
     return Done("");
@@ -122,7 +122,7 @@ inline int Run(const fs::path& user, const std::vector<std::string>& args) {
         const fs::path from(u8p::PathOf(args[1]));
         const saveimport::Found found = saveimport::Scan(from);
         for (const saveimport::Set& set : found.sets) {
-            if ((set.hunter ? "hunter" : "extra") != args[2] || u8p::Utf8(set.dir) != args[3]) continue;
+            if (set.Kind() != args[2] || u8p::Utf8(set.dir) != args[3]) continue;
             std::string error;
             return saveimport::Stage(user, set, &error) ? Done("") : Refused(error);
         }

@@ -1216,7 +1216,7 @@ private:
         items.push_back(Action("Open the guild cards and quests folder", [this] { if (host_.action) Say(host_.action("open_extra")); }, "Open"));
         items.push_back(Action("Import saves from a folder...", [this] { if (host_.action) Say(host_.action("import_pick")); }, "Choose"));
         if (host_.action && !host_.action("import_pending").empty()) {
-            items.push_back(Info("An import waits: it goes in at the next start.", 1));
+            items.push_back(Info("Import ready. Restart the game to apply it.", 1));
             items.push_back(Action("Cancel the import", [this] {
                 if (host_.action) host_.action("import_cancel");
                 Say("The import was cancelled.");
@@ -1276,20 +1276,23 @@ private:
             }
             if (f.size() < 6) continue;
             const std::string index = f[0], why = f[2];
-            const bool hunter = f[1] == "hunter";
+            const bool hunter = f[1] == "hunter", quests = f[1] == "quests";
             // (short: the day tells one copy from another; the whole time and the folder are in the row's help)
-            std::string label = Tr(hunter ? "Hunter" : "Cards and quests");
+            std::string label = Tr(hunter ? "Hunter" : quests ? "Event and DLC quests only" : "Cards and quests");
             label += hunter ? ": " + f[4] : " (" + f[4] + ")";
             label += "  " + (f[3].size() >= 10 ? f[3].substr(5, 5) : f[3]);
-            Item row = Action(label, [this, index, why, hunter] {
+            Item row = Action(label, [this, index, why, hunter, quests] {
                 if (why == "no-system") {
                     Say("It can't be imported: the \"system\" file is not beside it.");
+                } else if (why == "no-extra") {
+                    Say("It can't be imported yet: make your hunter and save once first.");
                 } else if (why == "incomplete") {
                     Say("It can't be imported: you have no cards or quests yet, so all 10 files are needed.");
                 } else if (confirm_ != "import:" + index) {
                     confirm_ = "import:" + index;
                     Say(hunter ? "This replaces your hunter saves. Press Enter again to confirm."
-                               : "Files with the same name are replaced. Press Enter again to confirm.");
+                        : quests ? "Your downloaded quests are replaced by these; nothing else changes. Press Enter again to confirm."
+                                 : "Files with the same name are replaced. Press Enter again to confirm.");
                 } else {
                     confirm_.clear();
                     SayHost(host_.action ? host_.action("import_apply:" + index) : "");

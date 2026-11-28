@@ -64,6 +64,16 @@ class SavesView:
         row.addWidget(self.btn_import)
         row.addStretch(1)
         lay.addLayout(row)
+        row = QHBoxLayout()
+        row.setContentsMargins(6, 2, 6, 0)
+        self.btn_quests = Button(self.tr("Import event and DLC quests...", "Importar misiones de evento y DLC..."), "default",
+                                 self.on_import_quests, height=32, size=10)
+        set_tip(self.tr("Choose a folder with quest1 to quest5 (from someone who has them). Only your downloaded quests change.",
+                        "Elige una carpeta con quest1 a quest5 (de alguien que las tenga). Solo cambian tus misiones descargadas."),
+                self.btn_quests)
+        row.addWidget(self.btn_quests)
+        row.addStretch(1)
+        lay.addLayout(row)
         self.lbl_message = _wrapped("", WARNING, 10)
         self.lbl_message.setVisible(False)
         lay.addWidget(self.lbl_message)
@@ -126,6 +136,7 @@ class SavesView:
         known = self.state is not None
         self.btn_backup.setEnabled(not self.busy and (not known or self.state["files"] > 0))
         self.btn_import.setEnabled(not self.busy)
+        self.btn_quests.setEnabled(not self.busy)
 
     def say(self, text, error=False):
         self.lbl_message.configure(text_color=ERROR if error else WARNING)
@@ -175,11 +186,11 @@ class SavesView:
 
         _clear(self.pending)
         if state["pending"]:
-            self._pending_row(self.tr(f"\"{state['pending']}\" is restored when you start the game.",
-                                      f"«{state['pending']}» se restaura al abrir el juego."), self.on_cancel_restore)
+            self._pending_row(self.tr(f"Restore ready: start the game to apply \"{state['pending']}\".",
+                                      f"Restauración lista: abre el juego para aplicar «{state['pending']}»."), self.on_cancel_restore)
         if state["import_pending"]:
-            self._pending_row(self.tr("An import waits: it goes in when you start the game.",
-                                      "Hay una importación esperando: entra al abrir el juego."), self.on_cancel_import)
+            self._pending_row(self.tr("Import ready. Start the game to apply it.",
+                                      "Importación lista. Abre el juego para aplicarla."), self.on_cancel_import)
 
         _clear(self.list_lay)
         if not backups:
@@ -276,6 +287,35 @@ class SavesView:
 
         self._call(("import-scan", folder), then)
 
+    def on_import_quests(self):
+        folder = qtshim.filedialog.askdirectory(self.tr("Choose the folder with the quests (quest1 to quest5)",
+                                                        "Elige la carpeta con las misiones (quest1 a quest5)"), "")
+        if not folder:
+            return
+        folder = os.path.normpath(folder)
+        self.close_found()
+        self.say(self.tr("Searching the folder...", "Buscando en la carpeta..."))
+
+        def then(ok, text, rows):
+            if not ok:
+                self._refused(text)
+                return
+            odd, cut, sets = c4u_saves.sets_from(rows)
+            quests = [found for found in sets if found["kind"] == "quests"]
+            if not quests:
+                self.say(self.tr("No quest files (quest1 to quest5) were found in that folder.",
+                                 "En esa carpeta no hay archivos de misiones (quest1 a quest5)."), error=True)
+                return
+            self.say("")
+            if len(quests) > 1 or cut:  # (several: the player picks which)
+                self.show_found(folder, odd, cut, quests)
+            elif quests[0]["why"]:
+                self._refused(quests[0]["why"])
+            else:
+                self.on_import_set(folder, quests[0])
+
+        self._call(("import-scan", folder), then)
+
     def close_found(self):
         _clear(self.found_lay)
         self.found.setVisible(False)
@@ -293,9 +333,12 @@ class SavesView:
             self.found_lay.addWidget(_wrapped(note, MUTED, 10))
         for found in sets:
             row, h = new_row(10)
-            hunter = found["kind"] == "hunter"
-            what = self.tr(f"Hunter ({found['files']})", f"Cazador ({found['files']})") if hunter else \
-                self.tr(f"Guild cards and quests ({found['files']} files)", f"Tarjetas y misiones ({found['files']} archivos)")
+            if found["kind"] == "hunter":
+                what = self.tr(f"Hunter ({found['files']})", f"Cazador ({found['files']})")
+            elif found["kind"] == "quests":
+                what = self.tr("Event and DLC quests only", "Solo misiones de evento y DLC")
+            else:
+                what = self.tr(f"Guild cards and quests ({found['files']} files)", f"Tarjetas y misiones ({found['files']} archivos)")
             label = Label(f"{what}  ·  {found['day']}", "#fff6e0", 10.5)
             set_tip(found["folder"], label)
             h.addWidget(label)
@@ -317,11 +360,19 @@ class SavesView:
         self.found.setVisible(True)
 
     def on_import_set(self, root, found):
-        if not self._confirm(self.tr(
+        if found["kind"] == "quests":
+            question = self.tr(
+                f"Import the event and DLC quests of this folder?\n\n{found['folder']}\n\nThey go in the next time you start the game, "
+                "in place of your downloaded quests. Your hunter, guild cards and Palicoes stay. Your saves are backed up first.",
+                f"¿Importar las misiones de evento y DLC de esta carpeta?\n\n{found['folder']}\n\nEntran la próxima vez que abras el "
+                "juego, en lugar de tus misiones descargadas. Tu cazador, tarjetas y camaradas no cambian. Antes se copian tus partidas.")
+        else:
+            question = None
+        if not self._confirm(question or self.tr(
                 f"Import the saves of this folder?\n\n{found['folder']}\n\nThey go in the next time you start the game, in place of the "
                 "ones of the same kind. Your saves are backed up first.",
                 f"¿Importar las partidas de esta carpeta?\n\n{found['folder']}\n\nEntran la próxima vez que abras el juego, en lugar de "
                 "las del mismo tipo. Antes se copian tus partidas.")):
             return
         self._call(("import", root, found["kind"], found["folder"]), self._then_refresh(
-            lambda _t: self.tr("It will be imported when you start the game.", "Se importará al abrir el juego.")))
+            lambda _t: self.tr("Your current saves will be backed up first.", "Antes de aplicarla se copian tus partidas actuales.")))

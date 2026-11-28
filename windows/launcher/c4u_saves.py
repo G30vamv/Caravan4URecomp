@@ -30,6 +30,7 @@ _WHY = {
     "not-a-folder": ("That folder is not there.", "Esa carpeta no existe."),
     "no-system": ("That save has no \"system\" file beside it, so the game would ignore it.",
                   "A esa partida le falta el archivo \"system\": el juego la ignoraría."),
+    "no-extra": ("Make your hunter and save once first.", "Crea tu cazador y guarda una vez primero."),
     "incomplete": ("Some of the guild card and quest files are missing.", "Faltan archivos de tarjetas y misiones."),
     "set-not-found": ("The folder changed since it was searched. Search it again.", "La carpeta cambió desde la búsqueda. Búscala otra vez."),
     "timeout": ("The game did not answer.", "El juego no respondió."),

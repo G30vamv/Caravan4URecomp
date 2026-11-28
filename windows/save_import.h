@@ -8,6 +8,9 @@
 //       it the game offers a new hunter) and the set takes the place of the whole save folder.
 //   the extra data (guild cards, quests, Palicoes): "card1".."card3", "cardbox", "otomo1", "quest1".."quest5": files of
 //       their own, which replace those of the same names. Where there is no extra data yet, all of them are needed.
+//   the downloaded quests alone (event and DLC quests), to take them from someone who has them: "quest1".."quest5" of any
+//       extra data found, offered apart so that the hunter, the guild cards and the Palicoes stay as they are. It needs extra
+//       data of its own already (a hunter made once).
 // Nothing is changed while a game runs: what is chosen is copied to <user>\.import-pending and put in at the next start,
 // over the saves as they are then, by the same safe steps as restoring a backup (a backup of the saves now first).
 // Only files of this game's sizes are taken (the USA version's, the one this program runs).
@@ -58,12 +61,24 @@ constexpr std::size_t kExtraFiles = 10;
 
 struct Set {
     bool hunter = true;
+    bool quests = false;             // only the downloaded quests of an extra data (hunter is false)
     fs::path dir;                    // where the files are
     std::vector<std::string> files;  // their names, sorted
     fs::file_time_type newest{};
     bool Has(const char* name) const { return std::find(files.begin(), files.end(), name) != files.end(); }
     bool Complete() const { return hunter ? Has("system") : files.size() == kExtraFiles; }
+    const char* Kind() const { return hunter ? "hunter" : quests ? "quests" : "extra"; }
 };
+
+// The downloaded quests of an extra data, as a set of their own (no files when it has none).
+inline Set QuestsOf(const Set& extra) {
+    Set quests = extra;
+    quests.quests = true;
+    quests.files.erase(std::remove_if(quests.files.begin(), quests.files.end(),
+                                      [](const std::string& name) { return name.compare(0, 5, "quest") != 0; }),
+                       quests.files.end());
+    return quests;
+}
 
 struct Found {
     std::vector<Set> sets;  // the newest first
@@ -114,7 +129,16 @@ inline Found Scan(const fs::path& root, const std::function<bool(const fs::path&
             std::sort(set->files.begin(), set->files.end());
             // (a lone "system" is no hunter's save: other things are called so)
             const bool worth = set->hunter ? (set->Has("user1") || set->Has("user2") || set->Has("user3")) : !set->files.empty();
-            if (worth) found.sets.push_back(std::move(*set));
+            if (!worth) continue;
+            if (set->hunter) {
+                found.sets.push_back(std::move(*set));
+                continue;
+            }
+            // an extra data with quests offers them alone too (after the whole of it; quests with nothing else: only so)
+            Set quests = QuestsOf(*set);
+            const bool only_quests = quests.files.size() == set->files.size();
+            if (!only_quests) found.sets.push_back(std::move(*set));
+            if (!quests.files.empty()) found.sets.push_back(std::move(quests));
         }
     }
     std::stable_sort(found.sets.begin(), found.sets.end(), [](const Set& a, const Set& b) { return a.newest > b.newest; });
@@ -136,6 +160,7 @@ inline bool HasExtra(const fs::path& user) {
 // Why a set cannot be brought into this user folder: "" it can, "no-system" or "incomplete".
 inline std::string WhyNot(const fs::path& user, const Set& set) {
     if (set.hunter) return set.Complete() ? "" : "no-system";
+    if (set.quests) return HasExtra(user) ? "" : "no-extra";
     return set.Complete() || HasExtra(user) ? "" : "incomplete";
 }
 
