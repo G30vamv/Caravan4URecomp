@@ -185,7 +185,7 @@ void QueueGpu::RendererMain() {
     u64 stat_busy = 0, stat_idle = 0, stat_items = 0, stat_max = 0, stat_depth = 0;
     auto stat_start = Clock::now();
     for (;;) {
-        std::function<void()> item;
+        QueuedWork item;
         {
             const auto idle_start = Clock::now();
             std::unique_lock lock(mutex_);
@@ -203,7 +203,7 @@ void QueueGpu::RendererMain() {
 
         const auto start = Clock::now();
         try {
-            item();
+            item.run();
         } catch (const std::exception& error) {
             MH4N_LOG(Error, kLog, "Renderer call failed: {}", error.what());
         } catch (...) {
@@ -222,11 +222,22 @@ void QueueGpu::RendererMain() {
                 stat_start = Clock::now();
             }
         }
-        {
-            std::lock_guard lock(mutex_);
-            ++completed_;
+        std::unique_lock lock(mutex_);
+        if (item.kind != WorkKind::Command) {
+            --refreshes_in_flight_;
+            frames_in_flight_ -= static_cast<u32>(item.kind == WorkKind::Frame);
+            if (held_refresh_ && !RefreshesFullLocked()) {
+                auto resume = std::exchange(held_refresh_, {});
+                lock.unlock();
+                // WaitIdle also fences scheduler work posted by the renderer.
+                proxy_->PostCompletion(std::move(resume));
+                lock.lock();
+            }
         }
-        done_cv_.notify_all();
+        ++completed_;
+        const bool wake_callers = blocked_ != 0;
+        lock.unlock();
+        if (wake_callers) done_cv_.notify_all();
     }
 }
 
@@ -240,49 +251,33 @@ bool StartsGpuWork(u32 addr, u32 value) {
 }
 }  // namespace
 
-u64 QueueGpu::Enqueue(std::function<void()> item, bool frame_end, ScreenChange change) {
-    if (frame_end) {
-        item = [this, frame = std::move(item)] {
-            std::exception_ptr error;
-            try {
-                frame();
-            } catch (...) {
-                error = std::current_exception();
-            }
-            {
-                std::lock_guard lock(mutex_);
-                --frames_in_flight_;
-            }
-            done_cv_.notify_all();
-            ReleaseHeldRefresh();
-            if (error) {
-                std::rethrow_exception(error);
-            }
-        };
-    }
-
+u64 QueueGpu::Enqueue(std::function<void()> work, ScreenChange change, WorkKind kind) {
+    const bool refresh = kind != WorkKind::Command;
+    const bool frame = kind == WorkKind::Frame;
     std::unique_lock lock(mutex_);
-    if (frame_end && frames_in_flight_ >= config_.max_frames_in_flight) {
+    if (frame && frames_in_flight_ >= config_.max_frames_in_flight) {
         frame_waits_.fetch_add(1, std::memory_order_relaxed);
     }
     const auto has_space = [&] {
-        return (!config_.hold_refresh || queue_.size() < config_.max_items_queued) &&
-               (!frame_end || frames_in_flight_ < config_.max_frames_queued);
+        return (!config_.hold_refresh || (queue_.size() < config_.max_items_queued &&
+                (!refresh || refreshes_in_flight_ < config_.max_refreshes_queued))) &&
+               (!frame || frames_in_flight_ < config_.max_frames_queued);
     };
     if (!has_space()) {
         const auto start = Clock::now();
         ++blocked_;
-        work_cv_.notify_one();
         done_cv_.wait(lock, has_space);
         --blocked_;
         RecordWait(wait_ns_, start);
     }
-    queue_.push_back(std::move(item));
+    const bool wake_renderer = queue_.empty();
+    queue_.push_back({std::move(work), kind});
     if (config_.hold_refresh) screen_change_ = std::max(screen_change_, change);
-    frames_in_flight_ += static_cast<u32>(frame_end);
+    frames_in_flight_ += static_cast<u32>(frame);
+    refreshes_in_flight_ += static_cast<u32>(refresh);
     const u64 seq = ++enqueued_;
     lock.unlock();
-    work_cv_.notify_one();
+    if (wake_renderer) work_cv_.notify_one();
     return seq;
 }
 
@@ -368,7 +363,7 @@ QueueGpu::ScreenChange QueueGpu::TakeScreenChange() {
 void QueueGpu::Execute(const GxCommand& command) {
     const auto id = static_cast<gx::CommandId>(command.words[0] & 0xFF);
     const auto change = id == gx::CommandId::CacheFlush ? ScreenChange::Touched : ScreenChange::Drawn;
-    Finished(Enqueue([this, command] { ForwardTarget("Execute").Execute(command); }, false, change));
+    Finished(Enqueue([this, command] { ForwardTarget("Execute").Execute(command); }, change));
 }
 
 void QueueGpu::WriteReg(u32 addr, u32 value) {
@@ -376,7 +371,7 @@ void QueueGpu::WriteReg(u32 addr, u32 value) {
     {
         std::lock_guard lock(regs_mutex_);
         const auto change = StartsGpuWork(addr, value) ? ScreenChange::Drawn : ScreenChange::Touched;
-        seq = Enqueue([this, addr, value] { ForwardTarget("WriteReg").WriteReg(addr, value); }, false, change);
+        seq = Enqueue([this, addr, value] { ForwardTarget("WriteReg").WriteReg(addr, value); }, change);
         regs_[addr] = value;
     }
     Finished(seq);
@@ -397,17 +392,17 @@ u32 QueueGpu::ReadReg(u32 addr) {
 void QueueGpu::SetBufferSwap(u32 screen, const FrameBufferInfo& info) {
     Finished(Enqueue([this, screen, info] {
         ForwardTarget("SetBufferSwap").SetBufferSwap(screen, info);
-    }, false, ScreenChange::Drawn));
+    }, ScreenChange::Drawn));
 }
 
 void QueueGpu::SetColorFill(u32 fill) {
-    Finished(Enqueue([this, fill] { ForwardTarget("SetColorFill").SetColorFill(fill); }, false, ScreenChange::Touched));
+    Finished(Enqueue([this, fill] { ForwardTarget("SetColorFill").SetColorFill(fill); }, ScreenChange::Touched));
 }
 
 void QueueGpu::FlushRegion(u32 vaddr, u32 size) {
     Finished(Enqueue([this, vaddr, size] {
         ForwardTarget("FlushRegion").FlushRegion(vaddr, size);
-    }, false, ScreenChange::Touched));
+    }, ScreenChange::Touched));
 }
 
 void QueueGpu::InvalidateRegion(u32 vaddr, u32 size) {
@@ -437,44 +432,13 @@ void QueueGpu::VBlank(u32 screen) {
 
 void QueueGpu::EnqueueVBlank(u32 screen, std::function<void(Gpu&)> vblank, bool new_picture) {
     const bool top = screen == 0;
-    if (top) {
-        std::lock_guard lock(mutex_);
-        ++refreshes_in_flight_;
-    }
+    const auto kind = !top ? WorkKind::Command : (new_picture ? WorkKind::Frame : WorkKind::Refresh);
     Finished(Enqueue([this, top, vblank = std::move(vblank)] {
-        // (the places are given back also when the wrapped GPU throws)
-        struct Done {
-            QueueGpu* self;
-            bool top;
-            ~Done() {
-                if (top) self->RefreshRendered();
-            }
-        } done{this, top};
         vblank(ForwardTarget("VBlank"));
         if (top && !config_.lockstep) {
             CollectFrameStats();
         }
-    }, top && new_picture));
-}
-
-// Renderer thread, once a top screen's refresh is done. Its frame place, if it had one, is given back by Enqueue's
-// wrapper after this returns, so the held refresh is looked at again there too (ReleaseHeldRefresh).
-void QueueGpu::RefreshRendered() {
-    {
-        std::lock_guard lock(mutex_);
-        --refreshes_in_flight_;
-    }
-    ReleaseHeldRefresh();
-}
-
-void QueueGpu::ReleaseHeldRefresh() {
-    std::function<void()> resume;
-    {
-        std::lock_guard lock(mutex_);
-        if (!held_refresh_ || RefreshesFullLocked()) return;
-        resume = std::exchange(held_refresh_, {});
-    }
-    proxy_->PostCompletion(std::move(resume));
+    }, ScreenChange::None, kind));
 }
 
 void QueueGpu::LoadInitState(const InitState& state) {

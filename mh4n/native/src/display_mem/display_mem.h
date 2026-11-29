@@ -118,6 +118,11 @@ private:
     u64 skipped_builds_ = 0;
     std::chrono::steady_clock::time_point last_vblank_time_{};
     std::chrono::steady_clock::time_point last_publish_{};  // the last refresh whose screens were built
+    struct RefreshStats {
+        double total_ms = 0, worst_ms = 0, previous_gap = 0;
+        double gpu_total_ms = 0, gpu_worst_ms = 0;
+        u32 samples = 0, jumps_1_5x = 0, jumps_2x = 0, over_12_ms = 0, gpu_samples = 0;
+    } refresh_stats_;
     u32 stall_logs_ = 0;
     double build_ms_ = 0;         // the recent cost of building both screens, in ms (VBlank: skips every second one when it is high)
     bool touch_hidden_ = false;   // a sink hides the touch screen (ScreenHidden(1)), as the renderer was last told

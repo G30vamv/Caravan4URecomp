@@ -122,14 +122,14 @@ std::shared_ptr<rhi::Image> MakeScreenImage(rhi::Backend& backend, const rhi::Im
             return kept;
         }
     }
-    auto image = backend.CreateImage(desc);
-    if (!image) return nullptr;
-    std::shared_ptr<rhi::Image> made = std::move(*image);
-    // full: the oldest one nobody uses gives its place up (the sizes change with the scale and the screen's shape)
+    // Free an idle slot before allocating for a new screen shape or format.
     if (pool.size() >= 16) {
         const auto spare = std::find_if(pool.begin(), pool.end(), [](const auto& kept) { return kept.use_count() == 1; });
         if (spare != pool.end()) pool.erase(spare);
     }
+    auto image = backend.CreateImage(desc);
+    if (!image) return nullptr;
+    std::shared_ptr<rhi::Image> made = std::move(*image);
     if (pool.size() < 16) pool.push_back(made);
     return made;
 }

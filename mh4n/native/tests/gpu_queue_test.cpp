@@ -1619,7 +1619,10 @@ TEST_CASE("queue/held_refresh_does_not_count_refreshes_with_nothing_new_as_pictu
     q.Refresh(false);                          // the eighth refresh queued
     CHECK(q.DeferNextRefresh(nothing));        // the cap on refreshes of any kind: the queue cannot grow for ever
     CHECK(q.BlockedCallers() == 0);
+    std::thread producer([&] { q.Refresh(false); });
+    WaitUntilBlocked(q, 1);
     rig.script.gate.Open();
+    producer.join();
     q.WaitIdle();
     CHECK(rig.host.RunPosted() >= 1);
 }

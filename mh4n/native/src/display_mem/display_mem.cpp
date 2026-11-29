@@ -391,46 +391,39 @@ void DisplayMemGpu::PublishVBlank(u32 screen, const FrameInfo* frame_info) {
         }
         if (last_vblank_time_.time_since_epoch().count() != 0) {
             // Pacing of the vblanks themselves: how even the game's own beat is (the log shows it every 600)
-            static double sum = 0, worst = 0;
-            static u32 n = 0, over_1_5x = 0, over_2x = 0, over_12 = 0;
-            static double gpu_sum = 0, gpu_worst = 0;  // the device's time a frame (timestamps), when the backend has them
-            static u32 gpu_n = 0;
+            auto& stats = refresh_stats_;
             // (read only in a diagnostic run, C4U_GPU_TIME=1 in the environment: the normal program does not ask the device for it)
 #ifdef C4U_GPU_TIME_LOG  // (a test build, not -Release: always read)
             static const bool gpu_time_log = true;
 #else
             static const bool gpu_time_log = std::getenv("C4U_GPU_TIME") != nullptr;
 #endif
-            if (!gpu_time_log) {
-            } else if (auto* debug = dynamic_cast<gpu::GpuDebug*>(&Inner())) {
+            if (auto* debug = gpu_time_log ? dynamic_cast<gpu::GpuDebug*>(&Inner()) : nullptr) {
                 if (const auto ns = debug->TakeFrameGpuTimeNs()) {
                     const double ms = static_cast<double>(*ns) / 1e6;
-                    gpu_sum += ms;
-                    gpu_worst = std::max(gpu_worst, ms);
-                    ++gpu_n;
+                    stats.gpu_total_ms += ms;
+                    stats.gpu_worst_ms = std::max(stats.gpu_worst_ms, ms);
+                    ++stats.gpu_samples;
                 }
             }
-            static double prev = 0;
-            sum += gap;
-            worst = std::max(worst, gap);
-            ++n;
-            if (prev > 0 && gap > prev * 1.5) ++over_1_5x;
-            if (prev > 0 && gap > prev * 2.0) ++over_2x;
-            if (gap > 12.0) ++over_12;
-            prev = gap;
-            if (n == 600) {
-                const double avg = sum / n;
+            stats.total_ms += gap;
+            stats.worst_ms = std::max(stats.worst_ms, gap);
+            ++stats.samples;
+            if (stats.previous_gap > 0 && gap > stats.previous_gap * 1.5) ++stats.jumps_1_5x;
+            if (stats.previous_gap > 0 && gap > stats.previous_gap * 2.0) ++stats.jumps_2x;
+            if (gap > 12.0) ++stats.over_12_ms;
+            if (stats.samples == 600) {
+                const double avg = stats.total_ms / stats.samples;
                 MH4N_LOG(Info, kLog, "vblank pacing: avg {:.2f} ms ({:.0f}/s), worst {:.1f} ms; {} jumps >1.5x the previous, {} >2x, {} over 12 ms (of 600)",
-                         avg, 1000.0 / avg, worst, over_1_5x, over_2x, over_12);
+                         avg, 1000.0 / avg, stats.worst_ms, stats.jumps_1_5x, stats.jumps_2x, stats.over_12_ms);
                 if (gpu_time_log) {
                     MH4N_LOG(Info, kLog, "GPU time a frame: avg {:.2f} ms, worst {:.2f} ms (of {} frames measured)",
-                             gpu_n ? gpu_sum / gpu_n : 0.0, gpu_worst, gpu_n);
+                             stats.gpu_samples ? stats.gpu_total_ms / stats.gpu_samples : 0.0,
+                             stats.gpu_worst_ms, stats.gpu_samples);
                 }
-                gpu_sum = gpu_worst = 0;
-                gpu_n = 0;
-                sum = worst = 0;
-                n = over_1_5x = over_2x = over_12 = 0;
+                stats = {};
             }
+            stats.previous_gap = gap;
         }
         last_vblank_time_ = now;
     }

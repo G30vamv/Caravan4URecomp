@@ -98,6 +98,24 @@ TEST_CASE("display_mem: null-display is a registered GPU, a display GPU, and nul
     CHECK(Registry<gpu::GpuFactory>::Instance().Find("null-display") != nullptr);
 }
 
+TEST_CASE("display_mem: refresh stats start a fresh sample for each display") {
+    Fixture first;
+    Fixture second;
+    u32 reports = 0;
+    SetLogFilter(LogFilter(LogLevel::Info));
+    SetLogSink([&](const LogRecord& record) {
+        if (record.message.starts_with("vblank pacing:")) ++reports;
+    });
+    for (int i = 0; i < 400; ++i) {
+        first.Gpu().VBlank(0);
+        second.Gpu().VBlank(0);
+    }
+    CHECK(reports == 0);
+    for (int i = 0; i < 201; ++i) first.Gpu().VBlank(0);
+    SetLogSink({});
+    CHECK(reports == 1);
+}
+
 TEST_CASE("display_mem: the top screen at the initial registers shows its VRAM framebuffer, upright") {
     Fixture f;
     f.PutRgb8(kTopDefault, Fixture::IndexOf(0, 1), {10, 20, 30});      // column 0, row 1

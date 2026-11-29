@@ -245,11 +245,13 @@ protected:
 private:
     void Start(std::function<void()> make_inner);
     void RendererMain();
-    void RefreshRendered();
-    void ReleaseHeldRefresh();
-    // Puts `item` on the queue and returns its sequence number. `frame_end`: the item is a
-    // VBlank(0), so the frame limit applies before it is queued.
-    u64 Enqueue(std::function<void()> item, bool frame_end = false, ScreenChange change = ScreenChange::None);
+    enum class WorkKind { Command, Refresh, Frame };
+    struct QueuedWork {
+        std::function<void()> run;
+        WorkKind kind = WorkKind::Command;
+    };
+    u64 Enqueue(std::function<void()> work, ScreenChange change = ScreenChange::None,
+                WorkKind kind = WorkKind::Command);
     bool RefreshesFullLocked() const {
         return frames_in_flight_ >= config_.max_frames_queued || refreshes_in_flight_ >= config_.max_refreshes_queued;
     }
@@ -269,7 +271,7 @@ private:
     mutable std::mutex mutex_;
     std::condition_variable work_cv_; // the renderer waits for work
     std::condition_variable done_cv_; // callers wait for completion
-    std::deque<std::function<void()>> queue_;
+    std::deque<QueuedWork> queue_;
     u64 enqueued_ = 0;
     u64 completed_ = 0;
     u32 frames_in_flight_ = 0;
