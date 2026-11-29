@@ -111,6 +111,29 @@ std::shared_ptr<rhi::Buffer> MakeReadback(rhi::Backend& backend, const rhi::Imag
     return made;
 }
 
+// The same for the picture itself: a new one for every copy of a screen was an allocation on the device made and freed
+// each time. An image only the pool holds is free: whoever shows it or has the GPU use it keeps a hold of its own until
+// the GPU is through (an image let go is destroyed at once, so that rule already had to hold).
+std::shared_ptr<rhi::Image> MakeScreenImage(rhi::Backend& backend, const rhi::ImageDesc& desc,
+                                            std::vector<std::shared_ptr<rhi::Image>>& pool) {
+    for (auto& kept : pool) {
+        if (kept.use_count() == 1 && kept->Width() == desc.width && kept->Height() == desc.height &&
+            kept->GetFormat() == desc.format) {
+            return kept;
+        }
+    }
+    auto image = backend.CreateImage(desc);
+    if (!image) return nullptr;
+    std::shared_ptr<rhi::Image> made = std::move(*image);
+    // full: the oldest one nobody uses gives its place up (the sizes change with the scale and the screen's shape)
+    if (pool.size() >= 16) {
+        const auto spare = std::find_if(pool.begin(), pool.end(), [](const auto& kept) { return kept.use_count() == 1; });
+        if (spare != pool.end()) pool.erase(spare);
+    }
+    if (pool.size() < 16) pool.push_back(made);
+    return made;
+}
+
 void CopyScreenToBuffer(rhi::Recorder& recorder, const rhi::Image& image, rhi::Buffer& buffer, bool keep_general = false) {
     const rhi::BufferImageRegion region{.image_rect = {0, 0, image.Width(), image.Height()}};
     recorder.CopyImageToBuffer(image, buffer, std::span{&region, 1}, keep_general);
@@ -238,18 +261,18 @@ bool Renderer::CaptureTransfer(const gx::TransferRegs& transfer, MemoryRange out
     desc.height = rows * scale_;
     desc.format = surface->image->GetFormat();
     desc.name = "PICA display transfer";
-    auto copy = backend_->CreateImage(desc);
+    auto copy = MakeScreenImage(*backend_, desc, screen_image_pool_);
     if (!copy) return use_cpu();
-    auto readback = (shared_screens_ || direct_screens_) ? nullptr : MakeReadback(*backend_, **copy, readback_pool_);
+    auto readback = (shared_screens_ || direct_screens_) ? nullptr : MakeReadback(*backend_, *copy, readback_pool_);
     auto recorder = backend_->BeginRecording();
     rhi::ImageCopyRegion region{};
     region.src_y = surface->image->Height() - (first_row + rows) * scale_;
     region.width = desc.width;
     region.height = desc.height;
-    recorder.CopyImage(*surface->image, **copy, std::span{&region, 1});
-    if (readback) CopyScreenToBuffer(recorder, **copy, *readback);
+    recorder.CopyImage(*surface->image, *copy, std::span{&region, 1});
+    if (readback) CopyScreenToBuffer(recorder, *copy, *readback);
     last_submission_ = backend_->Submit(std::move(recorder));
-    backend_->Retire(*copy, last_submission_);
+    backend_->Retire(copy, last_submission_);
     if (readback) backend_->Retire(readback, last_submission_);
     auto screen = std::make_shared<Screen>();
     screen->range = output;
@@ -259,7 +282,7 @@ bool Renderer::CaptureTransfer(const gx::TransferRegs& transfer, MemoryRange out
     screen->flip = transfer.FlipVertically();
     screen->sequence = ++screen_sequence_;
     screen->ready = last_submission_;
-    screen->image = std::move(*copy);
+    screen->image = std::move(copy);
     screen->source = {surface->key, first_row, width, rows};
     screen->readback = std::move(readback);
     const bool defer = (options_.async_screens || shared_screens_ || direct_screens_) && width % 8 == 0 && rows % 8 == 0 &&

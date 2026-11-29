@@ -664,6 +664,7 @@ void Renderer::Draw(const pica::DrawCall& source, bool touch_shown) {
         complete_screens_ = {};
         screen_jobs_.clear();
         readback_pool_.clear();
+        screen_image_pool_.clear();
         screen_pictures_.Reset();
         top_targets_ = {};
         touch_target_.reset();
@@ -753,6 +754,7 @@ void Renderer::Reset() {
     screen_pictures_.Reset();
     screen_jobs_.clear();
     readback_pool_.clear();
+    screen_image_pool_.clear();
     fragment_.Invalidate();
     assembler_.Reset();
     cpu_.Reset();

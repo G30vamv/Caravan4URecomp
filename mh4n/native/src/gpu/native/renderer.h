@@ -323,6 +323,7 @@ private:
     u32 attempted_draws_ = 0, recorded_draws_ = 0;
     u64 frame_ticks_ = 0;
     std::vector<std::shared_ptr<rhi::Buffer>> readback_pool_;
+    std::vector<std::shared_ptr<rhi::Image>> screen_image_pool_;  // the screen copies' images, used again
     // The screens conversion to upright RGBA runs on worker threads, one picture behind (render_screens.cpp, ReadScreen)
     struct ScreenJob;
     std::map<u64, std::shared_ptr<ScreenJob>> screen_jobs_;
