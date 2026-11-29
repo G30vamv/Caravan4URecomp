@@ -271,9 +271,10 @@ void GspState::ScheduleVBlank() {
 }
 
 void GspState::OnVBlank() {
+    vblank_event_ = 0;
+    auto* gpu = GetGpu();
     ++vblank_count_;
     pacing::Mark(pacing::kVBlank, static_cast<u32>(vblank_count_));
-    auto* gpu = GetGpu();
     // With the GPU on its own thread the game must not see a PDC before the GX commands it queued earlier are done
     // (a PDC may not overtake them): the buffer swaps are applied now, in their place in the queue, and the PDC is
     // delivered to the game once the queue reaches this point, before this tick's VBlanks are queued.
@@ -284,7 +285,8 @@ void GspState::OnVBlank() {
             ApplyVBlankSwap(gpu::Interrupt::PDC0, thread);
             ApplyVBlankSwap(gpu::Interrupt::PDC1, thread);
         }
-        gpu->PostAfterQueuedWork([this] {
+        gpu->PostAfterQueuedWork([this, alive = std::weak_ptr<char>(alive_)] {
+            if (alive.expired()) return;
             SignalInterrupt(gpu::Interrupt::PDC0, 0, false);
             SignalInterrupt(gpu::Interrupt::PDC1, 0, false);
         });
@@ -298,6 +300,14 @@ void GspState::OnVBlank() {
     }
 
     FollowDisplay();
+    // Queue the swaps and PDC at this deadline, ahead of any later guest commands. Only the next timer waits for space.
+    if (gpu && dynamic_cast<SteadyTimeSource*>(&kernel_->Clock().Source()) &&
+        gpu->DeferNextRefresh([this, alive = std::weak_ptr<char>(alive_)] {
+            if (!alive.expired()) ScheduleVBlank();
+        })) {
+        PublishVBlank();
+        return;
+    }
     ScheduleVBlank();
 }
 

@@ -28,7 +28,8 @@
 //    interrupts, which come in completion order). `max_frames_queued` (default 4, at least
 //    max_frames_in_flight + 1) is a safety cap on the memory a game that does not wait could
 //    queue: a VBlank(0) that finds that many frames queued blocks its caller until the renderer
-//    has finished one.
+//    has finished one. The queued display counts refreshes with new GPU work as frames and
+//    lets GSP defer scheduling its next refresh when either backlog limit is reached.
 //
 // Principle 6 (the owner rule, rhi-spike.md 9.4 item 5, rhi.h `OwnerRule`): the renderer thread
 // owns every image the wrapped GPU makes and is the only thread that records on them. With
@@ -76,6 +77,7 @@
 #include <optional>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "mh4n/gpu.h"
@@ -94,6 +96,13 @@ struct QueueConfig {
     // The safety cap: a VBlank(0) that finds this many frames queued blocks until one is rendered.
     // At least max_frames_in_flight + 1.
     u32 max_frames_queued = 4;
+    // DeferNextRefresh defers scheduling while max_frames_queued new pictures, or max_refreshes_queued refreshes
+    // of any kind, are not rendered yet. Off: it never does.
+    bool hold_refresh = false;
+    u32 max_refreshes_queued = 8;
+    // With hold_refresh the callers are not stopped at a refresh any more, so as a last resort a call that finds this many
+    // items queued waits. A game waits for its GPU interrupts long before.
+    u32 max_items_queued = 4096;
 };
 
 // The Host a wrapped GPU is built with when its writes into guest memory are to be run by
@@ -211,6 +220,8 @@ public:
     // The posted-work list of the QueueHost, null for a QueueGpu built around an existing GPU.
     QueueHost* Proxy() const { return proxy_.get(); }
 
+    bool DeferNextRefresh(const std::function<void()>& resume) override;
+
     // Posts scheduler work after the GPU has completed the work queued by the caller.
     void PostAfterQueued(std::function<void()> work);
     bool CanPostAfterQueued() const override { return proxy_ != nullptr; }
@@ -221,19 +232,27 @@ public:
     }
 
 protected:
-    // Queues a VBlank with settings captured when the scheduler requested it.
-    // With limit_next_frame the producer waits at the safety cap before starting another frame.
-    void EnqueueVBlank(u32 screen, std::function<void(Gpu&)> vblank, bool limit_next_frame = false);
+    // Queues a VBlank with settings captured when the scheduler requested it. A VBlank(0) that brings no new picture
+    // (`new_picture` false) takes no frame place: the frame limit counts what the renderer has to draw, not how often
+    // the screen refreshes.
+    void EnqueueVBlank(u32 screen, std::function<void(Gpu&)> vblank, bool new_picture = true);
+    enum class ScreenChange { None, Touched, Drawn };
+    // Consume changes from queued GPU commands since the previous top-screen refresh. Scheduler thread only.
+    ScreenChange TakeScreenChange();
     // Runs `fn` on the renderer thread, after everything queued, and waits; rethrows its exception.
     void RunSync(const std::function<void()>& fn, bool count = false);
 
 private:
     void Start(std::function<void()> make_inner);
     void RendererMain();
+    void RefreshRendered();
+    void ReleaseHeldRefresh();
     // Puts `item` on the queue and returns its sequence number. `frame_end`: the item is a
     // VBlank(0), so the frame limit applies before it is queued.
-    u64 Enqueue(std::function<void()> item, bool frame_end = false, bool limit_next_frame = false);
-    void WaitForFrameSlot(std::unique_lock<std::mutex>& lock);
+    u64 Enqueue(std::function<void()> item, bool frame_end = false, ScreenChange change = ScreenChange::None);
+    bool RefreshesFullLocked() const {
+        return frames_in_flight_ >= config_.max_frames_queued || refreshes_in_flight_ >= config_.max_refreshes_queued;
+    }
     // Returns when item `seq` is done; the time spent is counted as waiting when `count`.
     void WaitFor(u64 seq, bool count = true);
     // After an asynchronous call: in lockstep mode, waits for it.
@@ -254,6 +273,9 @@ private:
     u64 enqueued_ = 0;
     u64 completed_ = 0;
     u32 frames_in_flight_ = 0;
+    u32 refreshes_in_flight_ = 0;           // guarded by mutex_: VBlank(0)s queued, whatever they bring
+    std::function<void()> held_refresh_;    // guarded by mutex_: resume scheduling when a refresh slot opens
+    ScreenChange screen_change_ = ScreenChange::Drawn;  // guarded by mutex_
     u32 blocked_ = 0;
     bool stopping_ = false;
     bool started_ = false;

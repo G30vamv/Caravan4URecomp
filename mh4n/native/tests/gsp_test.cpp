@@ -1098,6 +1098,17 @@ public:
         }
         order.push_back(screen);
     }
+    bool CanPostAfterQueued() const override { return static_cast<bool>(on_defer_refresh); }
+    bool PostAfterQueuedWork(const std::function<void()>& work) override {
+        if (!CanPostAfterQueued()) return false;
+        queued_pdc = work;
+        return true;
+    }
+    bool DeferNextRefresh(const std::function<void()>& resume) override {
+        if (!on_defer_refresh) return false;
+        on_defer_refresh(resume);
+        return true;
+    }
 
     gpu::Host& host_;
     std::vector<gpu::GxCommand> executed;
@@ -1110,6 +1121,8 @@ public:
     std::vector<std::pair<u32, u32>> flushes, invalidations;
     std::vector<u64> vblank_ticks[2];
     std::vector<u32> order;  // the screens of the VBlank calls
+    std::function<void()> queued_pdc;
+    std::function<void(const std::function<void()>&)> on_defer_refresh;
 };
 
 RecordingGpu* g_recording = nullptr;
@@ -1124,11 +1137,13 @@ struct Fixture {
     ManualTimeSource* time = nullptr;
     std::unique_ptr<Runtime> runtime;
     std::vector<std::string> logged;
-    Fixture() {
-        auto source = std::make_unique<ManualTimeSource>();
-        time = source.get();
+    explicit Fixture(bool realtime = false) {
         RuntimeConfig config;
-        config.time = std::move(source);
+        if (!realtime) {
+            auto source = std::make_unique<ManualTimeSource>();
+            time = source.get();
+            config.time = std::move(source);
+        }
         runtime = std::make_unique<Runtime>(std::move(config));
         g_runtime = runtime.get();
         g_recording = nullptr;
@@ -1423,6 +1438,33 @@ TEST_CASE("gsp: VBlanks come every 4,481,136 ticks from the previous deadline, h
     CHECK(null_gpu->GetStats().vblanks[0] == state->VBlankCount());
     CHECK(null_gpu->GetStats().vblanks[1] == state->VBlankCount());
     CHECK(total_ns > 100000000000ull);
+}
+
+TEST_CASE("gsp: queue the current PDC before deferring the next refresh") {
+    Fixture f(/*realtime=*/true);
+    REQUIRE(f.runtime->Prepare(Parse({"--gpu", "gsp-test"}), {Phase::Devices, Phase::Services}));
+    const auto state = StateOf(f);
+    REQUIRE(g_recording != nullptr);
+    std::function<void()> resume;
+    g_recording->on_defer_refresh = [&](const std::function<void()>& work) {
+        CHECK(static_cast<bool>(g_recording->queued_pdc));
+        CHECK(g_recording->order == std::vector<u32>{0, 1});
+        resume = work;
+    };
+    const auto process_deadline = [&] {
+        while (f.runtime->Clock().Now() < state->NextVBlankTick()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        f.runtime->Scheduler().RunPending();
+    };
+    process_deadline();
+    REQUIRE(static_cast<bool>(resume));
+    process_deadline();
+    CHECK(state->VBlankCount() == 1);
+    g_recording->on_defer_refresh = {};
+    resume();
+    f.runtime->Scheduler().RunPending();
+    CHECK(state->VBlankCount() >= 2);
 }
 
 TEST_CASE("gsp: a refresh rate changes the period the next VBlank is scheduled with") {

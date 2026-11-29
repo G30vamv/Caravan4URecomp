@@ -32,6 +32,8 @@
 #include <fmt/format.h>
 
 #include "gpu/backend/rhi.h"
+#include "gpu/gx/engine.h"
+#include "gpu/pica/regs.h"
 #include "gpu/queue/queue_gpu.h"
 #include "gpu_capture/mgpu.h"
 #include "gpu_capture/player.h"
@@ -1146,7 +1148,7 @@ TEST_CASE("queue/the_time_a_caller_is_blocked_goes_to_queue_wait_us") {
     }
 }
 
-TEST_CASE("queue/guest_pointer_is_withheld_from_the_renderer_thread") {
+TEST_CASE("queue/guest_pointer_is_forwarded_for_dma_to_application_memory") {
     WATCHDOG();
     Rig rig;
     QueueGpu& q = rig.q();
@@ -1156,19 +1158,11 @@ TEST_CASE("queue/guest_pointer_is_withheld_from_the_renderer_thread") {
     {
         std::lock_guard lock(rig.script.guest_mutex);
         REQUIRE(rig.script.guest_pointers.size() == 1);
-        CHECK(rig.script.guest_pointers[0] == nullptr); // the real host would have served it
+        CHECK(rig.script.guest_pointers[0] == rig.host.GuestPointer(0x14000000, 16));
     }
-    if (kRhiChecks) {
-        REQUIRE(breaches.Total() == 1);
-        CHECK(breaches.All()[0].rule == rhi::OwnerRule::WrongThread);
-        CHECK(breaches.All()[0].message.find("GuestPointer") != std::string::npos);
-    } else {
-        WARN_MESSAGE(false,
-                     "the breach itself is not checked: the owner-rule checks are compiled out");
-    }
-    // the same from any other thread: nothing is ever handed out
+    CHECK(breaches.Total() == 0);
     REQUIRE(q.Proxy() != nullptr);
-    CHECK(q.Proxy()->GuestPointer(0x14000000, 4) == nullptr);
+    CHECK(q.Proxy()->GuestPointer(0x14000000, 4) == rig.host.GuestPointer(0x14000000, 4));
     // what the host forwards unchanged is still forwarded
     CHECK(q.Proxy()->PhysicalPointer(kMemBase, 4) == rig.host.memory.data());
     CHECK(q.Proxy()->VirtualToPhysical(0x1234) == std::optional<u32>(0x1234));
@@ -1527,4 +1521,168 @@ TEST_CASE("queue/the_capture_player_in_chained_mode_gives_the_same_results_with_
             fs::remove_all(fs::path(capture).parent_path(), ec);
         }
     }
+}
+
+// ---- the held refresh (a GPU that is behind holds the screen's refresh, it does not block the game thread)
+// -------------------------------------------------------------------------------------------------------
+
+namespace {
+
+// A queue whose refreshes can be told to bring nothing new, as the display's do.
+class RefreshQueue final : public QueueGpu {
+public:
+    using QueueGpu::QueueGpu;
+    using QueueGpu::ScreenChange;
+    using QueueGpu::TakeScreenChange;
+    void Refresh(bool new_picture) {
+        EnqueueVBlank(0, [](Gpu& target) { target.VBlank(0); }, new_picture);
+    }
+};
+
+struct RefreshRig {
+    Script script;
+    FakeHost host;
+    std::unique_ptr<RefreshQueue> queue;
+    explicit RefreshRig(u32 frames = 2, u32 refreshes = 8) {
+        script.host = &host;
+        QueueConfig config;
+        config.max_frames_queued = frames;
+        config.hold_refresh = true;
+        config.max_refreshes_queued = refreshes;
+        queue = std::make_unique<RefreshQueue>(
+            host, [this](Host& h) { return std::unique_ptr<Gpu>(std::make_unique<FakeGpu>(h, script)); }, config);
+    }
+    ~RefreshRig() { script.gate.Open(); }
+};
+
+}  // namespace
+
+TEST_CASE("queue/only_register_triggers_and_new_gpu_work_count_as_pictures") {
+    WATCHDOG();
+    RefreshRig rig;
+    auto& q = *rig.queue;
+    using Change = RefreshQueue::ScreenChange;
+    constexpr u32 trigger = pica::kGpuMmioBase + 4 * (pica::kExternalRegs + pica::reg::kCommandBufferTrigger);
+    CHECK(q.TakeScreenChange() == Change::Drawn);
+    q.Execute(Cmd(static_cast<u32>(gx::CommandId::CacheFlush), 0, 0, 0));
+    CHECK(q.TakeScreenChange() == Change::Touched);
+    q.WriteReg(trigger, 0);
+    CHECK(q.TakeScreenChange() == Change::Touched);
+    q.WriteReg(trigger + 4, 1);
+    q.FlushRegion(kMemBase, 16);
+    CHECK(q.TakeScreenChange() == Change::Drawn);
+    CHECK(q.TakeScreenChange() == Change::None);
+}
+
+TEST_CASE("queue/held_refresh_waits_for_two_new_pictures_and_resumes_once_without_blocking") {
+    WATCHDOG();
+    RefreshRig rig;
+    RefreshQueue& q = *rig.queue;
+    int resumed = 0;
+    std::vector<Interrupt> interrupts;
+    const std::function<void()> resume = [&] { ++resumed; };
+    CHECK_FALSE(q.DeferNextRefresh(resume));
+    q.Execute(Cmd(kGated, 0, 0, 0));
+    rig.script.entered.Wait();
+    q.Refresh(true);
+    CHECK_FALSE(q.DeferNextRefresh(resume));  // one picture behind: the game goes on
+    q.Execute(Cmd(kPlain, 0, 0, 1));
+    q.PostAfterQueued([&] { interrupts.push_back(Interrupt::PDC0); });
+    q.Refresh(true);
+    CHECK(q.DeferNextRefresh(resume));   // two behind: scheduling the next refresh waits
+    q.PostAfterQueued([&] { interrupts.push_back(Interrupt::DMA); });
+    CHECK(q.BlockedCallers() == 0);      // and nobody is blocked: the caller goes on with the rest
+    CHECK(rig.host.RunPosted() == 0);
+    CHECK(resumed == 0);
+    rig.script.gate.Open();
+    q.WaitIdle();
+    rig.host.RunPosted();
+    CHECK(resumed == 1);
+    CHECK(interrupts == std::vector<Interrupt>{Interrupt::PDC0, Interrupt::DMA});
+    CHECK_FALSE(q.DeferNextRefresh(resume));
+    rig.host.RunPosted();
+    CHECK(resumed == 1);
+}
+
+TEST_CASE("queue/held_refresh_does_not_count_refreshes_with_nothing_new_as_pictures") {
+    WATCHDOG();
+    RefreshRig rig(2, 8);
+    RefreshQueue& q = *rig.queue;
+    const std::function<void()> nothing = [] {};
+    q.Execute(Cmd(kGated, 0, 0, 0));
+    rig.script.entered.Wait();
+    q.Refresh(true);
+    for (int i = 0; i < 6; ++i) {
+        q.Refresh(false);
+        CHECK_FALSE(q.DeferNextRefresh(nothing));  // one picture and some repeats: not held
+    }
+    q.Refresh(false);                          // the eighth refresh queued
+    CHECK(q.DeferNextRefresh(nothing));        // the cap on refreshes of any kind: the queue cannot grow for ever
+    CHECK(q.BlockedCallers() == 0);
+    rig.script.gate.Open();
+    q.WaitIdle();
+    CHECK(rig.host.RunPosted() >= 1);
+}
+
+TEST_CASE("queue/held_refresh_is_never_lost_while_the_renderer_runs_on") {
+    WATCHDOG();
+    RefreshRig rig;
+    RefreshQueue& q = *rig.queue;
+    rig.script.gate.Open();
+    int held = 0, resumed = 0;
+    for (int frame = 0; frame < 20000; ++frame) {
+        bool waiting = true;
+        q.Execute(Cmd(kPlain, 0, 0, frame % 64));
+        q.Refresh(frame % 3 != 0);
+        if (q.DeferNextRefresh([&] {
+            waiting = false;
+            ++resumed;
+        })) {
+            ++held;
+            while (waiting) {
+                if (rig.host.RunPosted() == 0) std::this_thread::yield();
+            }
+        }
+    }
+    q.WaitIdle();
+    CHECK(held == resumed);
+    MESSAGE("held " << held << " of 20000 refreshes");
+}
+
+TEST_CASE("queue/with_the_refresh_held_a_flood_of_commands_still_meets_a_limit") {
+    WATCHDOG();
+    Script script;
+    FakeHost host;
+    script.host = &host;
+    QueueConfig config;
+    config.hold_refresh = true;
+    config.max_items_queued = 8;
+    RefreshQueue q(host, [&script](Host& h) { return std::unique_ptr<Gpu>(std::make_unique<FakeGpu>(h, script)); }, config);
+    q.Execute(Cmd(kGated, 0, 0, 0));
+    script.entered.Wait();
+    for (u32 i = 0; i < 8; ++i) q.Execute(Cmd(kPlain, 0, 0, i));  // eight fit behind the one being run
+    CHECK(q.BlockedCallers() == 0);
+    std::atomic<int> sent{0};
+    std::thread thread([&] {
+        q.Execute(Cmd(kPlain, 0, 0, 9));
+        sent = 1;
+    });
+    WaitUntilBlocked(q, 1);
+    CHECK(sent.load() == 0);
+    script.gate.Open();
+    thread.join();
+    q.WaitIdle();
+    CHECK(sent.load() == 1);
+}
+
+TEST_CASE("queue/held_refresh_is_off_unless_asked_for") {
+    WATCHDOG();
+    Rig rig;  // hold_refresh off
+    QueueGpu& q = rig.q();
+    q.Execute(Cmd(kGated, 0, 0, 0));
+    rig.script.entered.Wait();
+    for (int frame = 0; frame < 3; ++frame) q.VBlank(0);
+    CHECK_FALSE(q.DeferNextRefresh([] {}));
+    rig.script.gate.Open();
+    q.WaitIdle();
 }

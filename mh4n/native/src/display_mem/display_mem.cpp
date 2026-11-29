@@ -160,8 +160,9 @@ private:
 
 class QueuedDisplayGpu final : public gpu::queue::QueueGpu, public present::Display {
 public:
-    QueuedDisplayGpu(gpu::Host& host, const InnerMaker& make_inner)
-        : QueueGpu(host, make_inner, {.lockstep = false, .max_frames_in_flight = 1, .max_frames_queued = 2}) {}
+    QueuedDisplayGpu(gpu::Host& host, const InnerMaker& make_inner, bool lockstep)
+        : QueueGpu(host, make_inner, {.lockstep = lockstep, .max_frames_in_flight = 1, .max_frames_queued = 2,
+                                      .hold_refresh = !lockstep}) {}
 
     void Attach(std::shared_ptr<RuntimeLink> link) { link_ = std::move(link); }
 
@@ -185,10 +186,13 @@ public:
 
     void VBlank(u32 screen) override {
         if (finished_) return;
-        const auto frame = screen == 0 ? SampleFrame(link_.get()) : DisplayMemGpu::FrameInfo{};
+        auto frame = screen == 0 ? SampleFrame(link_.get()) : DisplayMemGpu::FrameInfo{};
+        const auto change = screen == 0 ? TakeScreenChange() : ScreenChange::None;
+        const bool drawn = Config().lockstep || change == ScreenChange::Drawn;
+        if (screen == 0 && !Config().lockstep) frame.unchanged = change == ScreenChange::None;
         EnqueueVBlank(screen, [screen, frame](gpu::Gpu& target) {
             static_cast<QueuedDisplayTarget&>(target).RenderVBlank(screen, frame);
-        }, true);
+        }, drawn);
     }
 
     void AddScreenSink(present::ScreenSink* sink) override {
@@ -265,7 +269,7 @@ std::unique_ptr<gpu::Gpu> MakeQueuedDisplay(gpu::Host& host, const Options& opti
         auto inner = (*factory)(queue_host, options);
         if (!inner) return nullptr;
         return std::make_unique<QueuedDisplayTarget>(queue_host, std::move(inner));
-    });
+    }, options.Has("--deterministic"));
 }
 
 } // namespace
@@ -431,6 +435,8 @@ void DisplayMemGpu::PublishVBlank(u32 screen, const FrameInfo* frame_info) {
         last_vblank_time_ = now;
     }
     if (sinks_.empty()) return;
+    // Coalesce repeated screen builds at high refresh rates. Periodic builds still pick up CPU framebuffer writes.
+    if (frame_info && frame_info->unchanged && last_vblank_time_ - last_publish_ < std::chrono::milliseconds(3)) return;
     const FrameInfo info = frame_info ? *frame_info : SampleFrame(link_.get());
     present::DisplayFrame frame{};
     frame.sequence = next_sequence_;
@@ -452,6 +458,7 @@ void DisplayMemGpu::PublishVBlank(u32 screen, const FrameInfo* frame_info) {
 
     pacing::Mark(pacing::kPublish, frame.game_frame);
     pacing::Mark(pacing::kPublishSwap, top_swaps_);
+    last_publish_ = last_vblank_time_;
     for (auto* sink : sinks_) sink->Publish(frame);
 }
 

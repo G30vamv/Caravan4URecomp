@@ -264,6 +264,7 @@ private:
     u64 asked_period_ticks_ = kFrameTicks;  // SetRefreshRate's (period_ticks_ is the display's while it follows it)
     u64 next_vblank_tick_ = 0;
     u64 vblank_event_ = 0;
+    std::shared_ptr<char> alive_ = std::make_shared<char>('\0');  // scheduler callbacks may outlive GSP
     u64 vblank_count_ = 0;
     u32 top_swaps_ = 0;  // the top screen's buffer swaps applied (the pacing trace)
     bool started_ = false;

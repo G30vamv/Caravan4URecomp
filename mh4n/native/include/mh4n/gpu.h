@@ -92,6 +92,9 @@ public:
     virtual bool PostAfterQueuedWork(const std::function<void()>& work) { (void)work; return false; }
     // Whether PostAfterQueuedWork is available (the GPU runs on its own thread).
     virtual bool CanPostAfterQueued() const { return false; }
+    // After queuing a refresh, a GPU at its backlog limit can defer scheduling the next one. In that case it returns
+    // true and posts `resume` to the scheduler when space opens. The game's other threads and timers keep running.
+    virtual bool DeferNextRefresh(const std::function<void()>& resume) { (void)resume; return false; }
 };
 
 // A GPU that runs another one (the renderer thread's queue, gpu/queue): what it wraps, for the lookups made while
