@@ -582,7 +582,7 @@ void GuestScheduler::Post(std::function<void()> fn) {
         posted_.push_back(std::move(fn));
         __atomic_store_n(&preempt_flag_, 1, __ATOMIC_RELEASE);
     }
-    cv_.notify_one();
+    time_.Notify(cv_);
 }
 
 void GuestScheduler::RaiseFlag() {
@@ -590,7 +590,7 @@ void GuestScheduler::RaiseFlag() {
         std::lock_guard lock(mutex_);
         __atomic_store_n(&preempt_flag_, 1, __ATOMIC_RELEASE);
     }
-    cv_.notify_one();
+    time_.Notify(cv_);
 }
 
 void GuestScheduler::RequestStop() {
@@ -599,7 +599,7 @@ void GuestScheduler::RequestStop() {
         stop_requested_ = true;
         __atomic_store_n(&preempt_flag_, 1, __ATOMIC_RELEASE);
     }
-    cv_.notify_one();
+    time_.Notify(cv_);
 }
 
 bool GuestScheduler::StopWanted() {

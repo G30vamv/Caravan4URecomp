@@ -23,7 +23,7 @@ public:
             std::unique_lock lock(mutex_);
             raise_ = {};
             deadline_.reset();
-            changed_.notify_all();
+            source_.Notify(changed_);
             finished_.wait(lock, [this] { return immediate_ == 0; });
         }
         if (worker_.joinable()) {
@@ -47,7 +47,7 @@ public:
             }
             ++generation_;
         }
-        changed_.notify_one();
+        source_.Notify(changed_);
         if (raise_now) {
             raise_now();
             std::lock_guard lock(mutex_);

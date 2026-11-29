@@ -27,6 +27,9 @@
 
 #include <algorithm>
 #include <atomic>
+#include <mutex>
+#include <condition_variable>
+#include <chrono>
 #include <string>
 #include <thread>
 #include <vector>
@@ -1181,4 +1184,79 @@ TEST_CASE("Shutdown lets go of threads that still wait, with their timeouts") {
     CHECK(sim.sched->RunPending() == false);
     // The event still lists the thread, which now lives only there; it goes away with the event.
     CHECK(never->GetWaitingThreads().size() == 1);
+}
+
+// The real source's timed wait (Windows: a high-resolution timer and an event beside the variable).
+
+TEST_CASE("a notification ends a timed wait at once, wherever it falls") {
+    SteadyTimeSource source;
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool flag = false;
+    std::atomic<int> asked{0};
+    std::atomic<bool> done{false};
+    constexpr int kRounds = 3000;
+    std::thread other([&] {
+        int seen = 0;
+        unsigned spin = 12345;
+        while (!done.load()) {
+            const int round = asked.load();
+            if (round == seen) {
+                std::this_thread::yield();
+                continue;
+            }
+            seen = round;
+            // from at once to some hundreds of microseconds: before the wait, as it goes to sleep, and well inside it
+            spin = spin * 1103515245u + 12345u;
+            const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds((spin >> 16) % 900);
+            while (std::chrono::steady_clock::now() < until) {
+            }
+            {
+                std::lock_guard lock(mutex);
+                flag = true;
+            }
+            source.Notify(cv);
+        }
+    });
+    int missed = 0, slow = 0;
+    for (int i = 1; i <= kRounds && missed == 0 && slow <= kRounds / 100; ++i) {
+        std::unique_lock lock(mutex);
+        flag = false;
+        asked.store(i);
+        const auto start = std::chrono::steady_clock::now();
+        // (a wake-up that got lost would show as the whole two seconds)
+        if (!source.WaitUntil(cv, lock, source.NowNs() + 2000 * kMs, [&] { return flag; })) ++missed;
+        if (std::chrono::steady_clock::now() - start > std::chrono::milliseconds(50)) ++slow;
+    }
+    done.store(true);
+    other.join();
+    CHECK(missed == 0);
+    CHECK(slow <= kRounds / 100);  // (a busy machine may hold a thread back now and then)
+}
+
+TEST_CASE("a timed wait that nothing wakes ends at its deadline and not before") {
+    SteadyTimeSource source;
+    std::mutex mutex;
+    std::condition_variable cv;
+    for (const s64 length : {100 * kUs, 400 * kUs, 700 * kUs, 1 * kMs, 3 * kMs, 6 * kMs}) {
+        int early = 0;
+        s64 worst = 0;
+        constexpr int kWaits = 60;
+        std::vector<s64> late;
+        for (int i = 0; i < kWaits; ++i) {
+            std::unique_lock lock(mutex);
+            const s64 deadline = source.NowNs() + length;
+            CHECK_FALSE(source.WaitUntil(cv, lock, deadline, [] { return false; }));
+            const s64 over = source.NowNs() - deadline;
+            if (over < 0) ++early;
+            late.push_back(over);
+        }
+        std::sort(late.begin(), late.end());
+        INFO("waits of " << length / 1000 << " us ended late by (us): median " << late[kWaits / 2] / 1000 << ", worst "
+                         << late.back() / 1000);
+        MESSAGE("waits of " << length / 1000 << " us ended late by (us): median " << late[kWaits / 2] / 1000 << ", worst "
+                            << late.back() / 1000);
+        CHECK(early == 0);
+        CHECK(late[kWaits / 2] < 2 * kMs);
+    }
 }

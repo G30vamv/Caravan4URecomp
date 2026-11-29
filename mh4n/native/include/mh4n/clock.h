@@ -16,6 +16,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <optional>
 
@@ -89,18 +90,26 @@ public:
     // stops waiting: false means the deadline was reached first. `lock` is held when it returns.
     virtual bool WaitUntil(std::condition_variable& cv, std::unique_lock<std::mutex>& lock,
                            std::optional<s64> deadline_ns, const std::function<bool()>& pred) = 0;
+    // Wakes the thread that waits on `cv` in WaitUntil, once what its predicate reads has been changed under its mutex.
+    // Every notification of a variable that is passed to WaitUntil goes through here (a source may be waiting on more than
+    // the variable), and only one thread at a time waits on such a variable.
+    virtual void Notify(std::condition_variable& cv) { cv.notify_one(); }
 };
 
 // std::chrono::steady_clock, counted from the construction of the source.
 class SteadyTimeSource final : public TimeSource {
 public:
-    SteadyTimeSource() : epoch_(std::chrono::steady_clock::now()) {}
+    SteadyTimeSource();
+    ~SteadyTimeSource() override;
     s64 NowNs() override;
     bool WaitUntil(std::condition_variable& cv, std::unique_lock<std::mutex>& lock,
                    std::optional<s64> deadline_ns, const std::function<bool()>& pred) override;
+    void Notify(std::condition_variable& cv) override;
 
 private:
+    struct HostWaits;  // (clock.cpp: on Windows, how a timed wait sleeps)
     std::chrono::steady_clock::time_point epoch_;
+    std::unique_ptr<HostWaits> waits_;
 };
 
 // Time that moves only when `Advance` or `WaitUntil` moves it, for tests and the replay tool.
