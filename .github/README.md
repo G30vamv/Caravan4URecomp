@@ -27,7 +27,7 @@ derived from Azahar.
 ## Features
 
 - **Native on Windows, no emulator.** The game's code is recompiled for your PC and drawn with Vulkan, with an internal resolution from 1x to 8x and a frame rate limit of up to 360 fps.
-- **A launcher** with every option, a mod manager, your saves and their backups, and updates that download only the files that changed.
+- **A launcher** with graphics profiles, button mapping, graphics card selection, save management, mods and updates that download only changed files.
 - **Your saves, looked after:** automatic backups, a protection for a save cut short while the game writes it, and importing saves from another folder.
 - **Play on one screen.** The touch screen's menus can go to the top screen, 16:9 fills the window with no black bars, and the world map opens on the main screen with a key or a button.
 - **Keyboard, mouse and controllers.** The mouse is the stylus; DualSense and Xbox-style controllers work, and every button can be changed (the PlayStation touchpad click too). Skipping a cutscene has its own key and button.
@@ -48,41 +48,43 @@ I'd rather be upfront about what I have actually tested.
 - Keyboard, mouse (as the stylus of the touch screen) and controller, including a DualSense over Bluetooth and typing a hunter's name with a controller.
 - Windowed and fullscreen (F11 or Alt+Enter), resizing, and an internal resolution of 1x to 8x.
 - The skip button for the cutscene of eating and the one after killing a monster, with Tab, Start, Back or the PlayStation touchpad.
-- The one-screen arrangement, 16:9, and the world map on the main screen (opened with M, Start, Back or the touchpad, with Solo / multiplayer on Y or N).
+- The one-screen arrangement, 16:9, and the world map on the main screen (opened with M, Start, Back or the touchpad, with the Solo / multiplayer button showing the key or controller button to press).
 - The in-game menu and the launcher: I checked each page, changed options and saw them applied.
 - Network rooms that speak the same protocol as Azahar's: I joined a real public room from the menu while the game was running, and I played Local Play in a Gathering Hall with another player.
 - Saves backups, mods listed, turned on and off and ordered from the launcher, and Discord Rich Presence on a real Discord.
 - Starting with no previous save: I created a hunter and a Palico, saved, reopened the game and loaded it. (Up to 0.5.0 the game closed at start in that case.)
 - A save cut short: I stopped the real game right after it emptied the save file, and the next start put the last finished save back.
 - Importing saves from a folder through the in-game menu, and the offer to use a save that is in the wrong place.
-- Infinite items in real hunts, and giving items to the item box and to the pouch.
+- Infinite items in real hunts, giving items to the item box and pouch, and sending Palico rewards to the box in one go.
+- Key quest marks and infinite sharpness in solo play, and importing event quests by themselves. I also tested the new launcher with a mouse, Acrylic and 150% Windows scaling.
+- I measured the three graphics profiles in the village on an RTX 4070 and an integrated AMD GPU.
 
 **Not tested yet:**
 - The **update button of the launcher** in its window. The update itself (checking, downloading, checking each file and applying) was tested against real releases, without the button and the automatic restart.
 - The vote to end the wait after a quest online: it needs two players with this version.
 - Importing saves exported by Azahar, Citra, JKSM or Checkpoint themselves, and the Windows folder dialog used to choose them (I tested the import with copies of my own save files).
 - A real power cut while saving (I tested it by stopping the program).
-- In a hunt: the damage meter, the damage multiplier, the latest changes to invincibility, the size and position of the monster's life bar, and ammunition given to yourself going straight to the gunner's pouch.
+- In a hunt, I still need to check the damage meter and multiplier, monster size, crowns and part breaks, the life bar's size and position, and ammunition given to yourself going straight to the gunner's pouch.
 - The launcher flickering when the game closes is fixed in the code, but I haven't checked it on screen.
 - The launcher on other PCs and on Windows 10, and with other languages than English and Spanish.
-- My own controller reader with real controllers (a DualSense and a GameSir work through the usual path), and the HidHide offer.
-- What the game's CPU thread costs in the village: the game runs at about 100 to 115 fps there whatever the resolution, and I plan to look into it.
+- I tried the USB DualSense with my own controller reader. Other controllers with that reader and the HidHide offer still need checking.
 - The skip button in cutscenes other than the two above, and the mouse as the camera (**F3**, or `mouse_camera = on`).
 - Resolutions of 9x and 10x: the picture still comes out black there.
-- Other GPUs and drivers, building with MSVC (I build with clang from llvm-mingw), and Windows and Android crossplay.
+- More GPUs and drivers, building with MSVC (I build with clang from llvm-mingw), and Windows and Android crossplay.
 - A few moments still stutter a little (the roar of some monsters, and very high frame-rate limits); there is an optional, experimental setting for the stutters while shaders are prepared.
 
 ## Getting it
 
-The releases are on the [Releases](https://github.com/G30vamv/Caravan4URecomp/releases) page; the latest is **0.6.0**, tagged `windows-v0.6.0`. This port has its
+The releases are on the [Releases](https://github.com/G30vamv/Caravan4URecomp/releases) page; the latest is **0.7.0**, tagged `windows-v0.7.0`. This port has its
 own version numbers, following [semantic versioning](https://semver.org) (while the number starts with 0, anything can still
 change), and they are tagged `windows-vX.Y.Z` so they don't mix with the older tags in this repository (`v0.1.0` to `v1.0`),
 which are 4u-native's own. Each download has its SHA-256 next to it. The program is not code-signed, so Windows may show a
 SmartScreen warning: "More info", then "Run anyway". You can also build it yourself (see [Building](#building)).
 
-**Updating from 0.5.0:** close every copy of the game first. You can use the launcher's update, or unzip the new version over
-your folder: the download has no settings file, so yours is kept, and your `game` folder is not touched. You don't need to
-build the game's code library again.
+**Updating from 0.6.0.** Close the game, then use the launcher update or unzip the new version over your installation.
+The 0.7.0 adds game hooks, so **prepare the game again once** when prompted. You can keep your saves and settings.
+If Windows permissions prevent the 0.6.0 executables from opening, run `icacls "<port folder>" /reset /T /C` in an
+administrator terminal with the path to your installation.
 
 ## What you need
 
@@ -103,13 +105,13 @@ you change files. What it builds is made from your game: keep it for yourself an
 `Caravan4URecomp-Launcher.exe` sits next to the program and edits `Caravan4URecomp.ini`, the same file the in-game menu uses.
 Everything is saved as soon as you change it.
 
-- **Play:** a summary of your settings, the Play button, quick actions and the last lines of the game's log.
-- **Graphics, Game, Controls, Audio, Online, Saves, System:** every option of the in-game menu, and the ones that only apply
-  when the game starts (the game is closed while the launcher is open, so it can always change them). Hover an option for
-  its explanation.
+- **Play** shows your settings, the Play button, and the game's recent log.
+- **Graphics** offers Performance, Balanced and Quality profiles. **Controls** lets you assign keyboard and controller buttons.
+- **Game** groups the hunting HUD and comforts. **System** has audio, graphics card selection and a diagnostic report you can review before sharing.
+- Hover the information icon next to an option for its explanation.
 - **Mods:** add a mod as a `.zip` or a folder, turn mods on and off, change their order and remove them. A mod that changes the
   game's files works; a mod that changes its code is installed turned off, because the game's library is built without it.
-- **Saves:** opens your saves, your guild cards and quests, and the automatic backups (importing saves is in the in-game menu).
+- **Saves** lets you back up, restore, delete a backup and import saves or just event and DLC quests. Restores and imports apply at the next game start after a backup.
 - **Updates:** it looks for a new version when it opens (you can turn that off in the gear menu) and, if you accept, downloads
   only the files that changed, checks each one against its SHA-256, replaces them and opens again. Your settings, your saves
   and your game folder are never touched, and the files it replaces are kept in a backup folder next to the program.
@@ -155,6 +157,10 @@ hidden), its size and its corner. The other layouts are **stacked**, **overlay**
 back to "default" in the game options) only apply the next time the game starts: the menu saves them, says so, and lists them
 until you close the game; it never restarts anything by itself. **Graphics > Open the HD textures folder** opens the folder for
 texture packs.
+
+## Key quests and hunting options
+
+In **Game**, turn on key quest marks to see a diamond on the village and Gathering Hall boards. A filled diamond marks a cleared key quest. The monster's life bar can show its size, crown, part breaks and the last zone hit. Under **Mods**, Infinite Sharpness stops weapon wear, and the damage multiplier applies to your own hits on large monsters.
 
 ## Your saves
 
@@ -299,11 +305,13 @@ El historial de cada versión está en la página de [Releases](https://github.c
 
 **Estado:** probado en Windows 11 con una RTX 4070: el juego corre, he completado misiones y cacerías, funciona con teclado, ratón y mando (también un DualSense por Bluetooth), entré a una sala pública real de Azahar y jugué Local Play con otra persona. En la aldea con texturas HD a 6x va a unos 90–115 fps. En la 0.6.0 probé además: empezar sin ninguna partida (crear cazador y camarada, guardar y volver a cargar; hasta la 0.5.0 el juego se cerraba al abrir en ese caso), recuperar un guardado cortado, importar partidas desde una carpeta y, en cacerías reales, los objetos infinitos y darse objetos. **Sin probar todavía:** el botón de actualizar del launcher en su ventana (la actualización en sí sí la probé contra releases reales), importar partidas exportadas por Azahar, Citra, JKSM o Checkpoint y el diálogo de carpeta de Windows, un apagón real mientras guarda, en caza el contador y el multiplicador de daño, los últimos cambios de invencible, el tamaño y la posición de la barra del monstruo y que la munición dada vaya directa a la bolsa de artillero, el voto para terminar la espera en línea, el launcher en otros PC y en Windows 10, 9x y 10x (siguen en negro), otras GPU y MSVC. Algunos momentos aún se entrecortan un poco (el rugido de algunos monstruos y los límites de fps muy altos). El parpadeo del launcher al cerrarse el juego está corregido en el código, pero no lo he comprobado en pantalla.
 
+**Novedades de la 0.7.0.** Rediseñé el launcher y añadí perfiles gráficos, mapeo, elección de GPU, gestión de partidas e informes de diagnóstico. Puedes importar solo eventos y DLC. El mapa indica su tecla o botón. El juego puede marcar las misiones clave, mostrar tamaño, corona y roturas del monstruo, conservar el filo y multiplicar solo tus golpes a monstruos grandes. También puedes enviar a caja las recompensas de los camaradas de una vez. Probé el launcher con ratón, Acrylic y escala al 150 %, y medí los perfiles en la aldea con una RTX 4070 y una AMD integrada.
+
 **Tus partidas:** en el menú del juego, **Partidas → Importar partidas de una carpeta** busca los archivos de guardado en la carpeta que elijas, te muestra lo que encuentra y lo aplica al volver a abrir el juego, tras una copia de las tuyas. Una partida de cazador necesita su archivo `system` al lado y reemplaza tus cazadores; las tarjetas y misiones reemplazan las del mismo nombre. Solo se aceptan partidas de la versión USA. Los botones del menú y del launcher abren directamente la carpeta de tus partidas y la de tarjetas y misiones. Si el juego se corta mientras guarda, al volver a abrir se recupera el último guardado terminado. **Mods → Dar objetos** (truco) te pone objetos en el baúl (en una aldea) o en la bolsa (en una misión).
 
-**Para actualizar desde la 0.5.0:** cierra antes todas las copias del juego. Sirve el botón del launcher o descomprimir la versión nueva encima de tu carpeta: la descarga no trae archivo de ajustes, así que conservas el tuyo, y tu carpeta `game` no se toca. No hace falta volver a construir la librería del juego.
+**Para actualizar desde la 0.6.0.** Cierra el juego y usa el actualizador o descomprime la versión nueva sobre la instalación. La 0.7.0 añade puntos de enganche, así que **prepara el juego otra vez** cuando se te pida. Conservas tus partidas y ajustes. Si los permisos de Windows impiden abrir la 0.6.0, ejecuta `icacls "<carpeta del port>" /reset /T /C` en una terminal como administrador, con la ruta de tu instalación.
 
-**Cómo se usa:** la última versión es la 0.6.0, en la página de Releases (con su suma SHA-256). Descomprime todo en una carpeta y abre `Caravan4URecomp-Launcher.exe` (o `Caravan4URecomp.exe` directamente). La primera vez que pulses Jugar te pide los dos archivos del juego y construye la librería de código para tu PC. El menú del juego se abre con **F1** o **L3 + R3**. Online usa las mismas salas que Azahar: menú → Online → **Alojar una sala** (copia al portapapeles la dirección con puerto de tu Radmin VPN, Hamachi, ZeroTier o Tailscale, o de tu red local, para mandarla a tus amigos) o **Unirse con la dirección copiada**, salas públicas (el * marca las de MH4U) o una dirección `HOST:PORT`; y luego, en el juego, Gathering Hall → Local Play.
+**Cómo se usa:** la última versión es la 0.7.0, en la página de Releases (con su suma SHA-256). Descomprime todo en una carpeta y abre `Caravan4URecomp-Launcher.exe` (o `Caravan4URecomp.exe` directamente). La primera vez que pulses Jugar te pide los dos archivos del juego y construye la librería de código para tu PC. El menú del juego se abre con **F1** o **L3 + R3**. Online usa las mismas salas que Azahar: menú → Online → **Alojar una sala** (copia al portapapeles la dirección con puerto de tu Radmin VPN, Hamachi, ZeroTier o Tailscale, o de tu red local, para mandarla a tus amigos) o **Unirse con la dirección copiada**, salas públicas (el * marca las de MH4U) o una dirección `HOST:PORT`; y luego, en el juego, Gathering Hall → Local Play.
 
-Para compilarlo: `windows\build.ps1 [-Launcher]` y `windows\package.ps1 -Version 0.6.0` (CMake, Ninja, llvm-mingw y Python). Los créditos y la licencia
+Para compilarlo: `windows\build.ps1 [-Launcher]` y `windows\package.ps1 -Version 0.7.0` (CMake, Ninja, llvm-mingw y Python). Los créditos y la licencia
 están arriba; los términos adicionales de khorne-hub siguen aplicando.
