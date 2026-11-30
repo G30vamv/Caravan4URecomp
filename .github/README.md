@@ -20,8 +20,8 @@ derived from Azahar.
 **This project includes no game code, game files, ROMs or keys. You need your own copy of the game.**
 
 <p align="center">
-  <img src="images/launcher-play.png" alt="The launcher: Play tab" width="48%">
-  <img src="images/launcher-graphics.png" alt="The launcher: Graphics tab" width="48%">
+  <img src="images/launcher-play.png" alt="Caravan4URecomp 0.7.0 launcher, Play tab" width="48%">
+  <img src="images/launcher-graphics.png" alt="Caravan4URecomp 0.7.0 launcher, Graphics tab" width="48%">
 </p>
 
 ## Features
@@ -118,7 +118,7 @@ Everything is saved as soon as you change it.
 - The gear menu has the launcher's own options: its language (English or Spanish), animations, the Acrylic effect of Windows 11
   and whether it minimizes while you play.
 
-<p align="center"><img src="images/launcher-mods.png" alt="The launcher: Mods tab" width="70%"></p>
+<p align="center"><img src="images/launcher-mods.png" alt="Caravan4URecomp 0.7.0 launcher, Mods tab" width="70%"></p>
 
 The launcher is Python (PySide6) code adapted from the launcher of my MH3U port, in this project's colours. You can build it with
 `windows\launcher\build_launcher.ps1` (it needs Python with PySide6-Essentials, Pillow and PyInstaller).
