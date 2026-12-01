@@ -10,6 +10,7 @@
 # (no VK_USE_PLATFORM_* is defined). Nothing here runs at static initialisation, and nothing loads Vulkan until
 # an instance is created (volkInitialize).
 set(MH4N_RHI_DIR "${MH4N_ROOT}/third_party/rhi")
+set(C4U_PLUME_D3D12_DIR "" CACHE PATH "Directory containing the pinned Plume D3D12 and D3D12MA sources")
 
 add_library(mh4n_rhi_plume STATIC "${MH4N_RHI_DIR}/plume/patched/plume_vulkan.cpp")
 set_target_properties(mh4n_rhi_plume PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
@@ -23,6 +24,39 @@ target_compile_definitions(mh4n_rhi_plume PRIVATE $<$<BOOL:${WIN32}>:NOMINMAX>)
 # Third-party code: no warnings of ours (mh4n_warnings is not linked).
 target_compile_options(mh4n_rhi_plume PRIVATE $<IF:$<BOOL:${MSVC}>,/w,-w>)
 target_link_libraries(mh4n_rhi_plume PUBLIC Threads::Threads ${CMAKE_DL_LIBS})
+
+if (WIN32 AND C4U_PLUME_D3D12_DIR)
+    set(d3d12_sources "")
+    foreach (name plume_d3d12.cpp D3D12MemAlloc.cpp)
+        set(input "${C4U_PLUME_D3D12_DIR}/${name}")
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${input}")
+        file(READ "${input}" source)
+        if (MINGW)
+            # llvm-mingw provides the DXGI GUIDs through its DXGI headers and omits the GPU_UPLOAD enum name.
+            string(REPLACE "#include <dxguids.h>" "#include <dxgi1_4.h>" source "${source}")
+            string(REPLACE "return D3D12_HEAP_TYPE_GPU_UPLOAD;" "return static_cast<D3D12_HEAP_TYPE>(5);" source "${source}")
+        endif()
+        if (name STREQUAL "plume_d3d12.cpp")
+            # A sampleable 24-bit PICA depth surface uses a typeless resource with typed views.
+            string(REPLACE "case RenderFormat::D32_FLOAT_S8_UINT:"
+                   "case RenderFormat::D24_UNORM_S8_UINT: return DXGI_FORMAT_R24G8_TYPELESS;\n        case RenderFormat::D32_FLOAT_S8_UINT:"
+                   source "${source}")
+            string(REPLACE "static DXGI_FORMAT toDXGITextureView(RenderFormat format) {"
+                   "static DXGI_FORMAT toDXGITextureView(RenderFormat format) {\n        if (format == RenderFormat::D24_UNORM_S8_UINT) return DXGI_FORMAT_R24_UNORM_X8_TYPELESS;"
+                   source "${source}")
+            string(REPLACE "static DXGI_FORMAT toDXGIDepthStencilView(RenderFormat format) {"
+                   "static DXGI_FORMAT toDXGIDepthStencilView(RenderFormat format) {\n        if (format == RenderFormat::D24_UNORM_S8_UINT) return DXGI_FORMAT_D24_UNORM_S8_UINT;"
+                   source "${source}")
+        endif()
+        set(output "${CMAKE_CURRENT_BINARY_DIR}/${name}")
+        file(CONFIGURE OUTPUT "${output}" CONTENT "${source}" @ONLY)
+        list(APPEND d3d12_sources "${output}")
+    endforeach()
+    target_sources(mh4n_rhi_plume PRIVATE ${d3d12_sources})
+    target_compile_definitions(mh4n_rhi_plume PUBLIC C4U_D3D12_RHI PRIVATE WINVER=0x0a00 STRICT)
+    target_include_directories(mh4n_rhi_plume SYSTEM PUBLIC "${C4U_PLUME_D3D12_DIR}")
+    target_link_libraries(mh4n_rhi_plume PUBLIC d3d12 dxgi dxguid)
+endif()
 
 mh4n_module(
     SOURCES

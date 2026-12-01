@@ -67,6 +67,12 @@ Layout LayoutOf(float width, float height);
 void WindowOf(const Layout& layout, std::size_t total, int sel, int* first, int* fit, int scroll = -1);
 
 // The life of a large monster over the game (the panel of the ini's monster_hp): what the drawing needs of it.
+struct HudPart {
+    std::string name;
+    int stagger = -1, break_progress = -1;
+    bool last_hit = false;
+};
+
 struct HudBar {
     std::uint32_t id = 0;     // the monster (the trail of its bar is kept by it)
     std::string name;         // "Monster 1"
@@ -77,7 +83,7 @@ struct HudBar {
     std::string crown_text;   // the crown's words ("": it has none)
     bool crown_silver = false;
     std::string breaks_text;  // "Breaks 1/3" ("": not shown)
-    std::string zone_text;    // the zone hit last: how far to its flinch and its break
+    std::vector<HudPart> parts;
 };
 // The damage meter (the ini's damage_meter): what the monster being fought has taken, drawn under its life plate.
 struct HudMeter {

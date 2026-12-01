@@ -442,11 +442,13 @@ class KeyCapture(QPushButton):
 class OptionsForm:
     """Builds the groups of options and keeps their widgets in step with the ini."""
 
-    def __init__(self, schema, store, lang_fn, on_changed=None):
+    def __init__(self, schema, store, lang_fn, on_changed=None, *, d3d12=False, frame_generation=()):
         self.schema = schema  # the module c4u_options
         self.store = store    # .get(key) -> str (effective), .set(key, value)
         self.lang = lang_fn
         self.on_changed = on_changed or (lambda key: None)
+        self.frame_generation = frame_generation
+        self.d3d12 = d3d12
         self.widgets = {}     # key -> (kind, widget)
         self.rows = {}        # key -> row widget (hidden / disabled by depends_on)
         self.gpus = None      # [(name, kind)] once the PC's cards are known
@@ -479,7 +481,10 @@ class OptionsForm:
 
     # ---- groups -----------------------------------------------------------------------------------------------------------
     def options_of(self, tab, section=None):
-        return [o for o in self.schema.by_tab(tab) if o.visible and (section is None or o.section == section)]
+        return [o for o in self.schema.by_tab(tab)
+                if o.visible and (section is None or o.section == section)
+                and (o.key != "graphics_backend" or self.d3d12)
+                and (o.key != "frame_generation" or self.frame_generation)]
 
     def section_card(self, tab, section):
         """(block, its layout) with every option of that section, in the schema's order."""
@@ -824,6 +829,10 @@ class OptionsForm:
 
     def refresh_dependencies(self):
         for key, row in self.rows.items():
+            if key == "frame_generation":
+                backend = self.store.get("graphics_backend") if self.d3d12 else "vulkan"
+                row.setEnabled(backend in self.frame_generation)
+                continue
             opt = self.schema.by_key(key)
             conditions = self._conditions(opt)
             if not conditions:

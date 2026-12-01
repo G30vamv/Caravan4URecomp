@@ -6,6 +6,9 @@
 #include <fmt/format.h>
 
 #include "gpu/backend/core/impl.h"
+#ifdef C4U_D3D12_RHI
+#include "gpu/backend/core/d3d12_backend.h"
+#endif
 #include "gpu/backend/core/ring_alloc.h"
 #include "mh4n/log.h"
 
@@ -153,6 +156,9 @@ std::span<u8> Buffer::Mapped() const {
 }
 
 void Buffer::Flush(u64 offset, u64 size) const {
+#ifdef C4U_D3D12_RHI
+    if (impl_->backend->d3d12) return;
+#endif
     if (impl_->mapped != nullptr && offset < impl_->desc.size) {
         Backend::Impl& backend = *impl_->backend;
         vmaFlushAllocation(backend.device->allocator, impl_->vulkan()->allocation, offset,
@@ -161,6 +167,9 @@ void Buffer::Flush(u64 offset, u64 size) const {
 }
 
 void Buffer::Invalidate(u64 offset, u64 size) const {
+#ifdef C4U_D3D12_RHI
+    if (impl_->backend->d3d12) return;
+#endif
     if (impl_->mapped != nullptr && offset < impl_->desc.size) {
         Backend::Impl& backend = *impl_->backend;
         vmaInvalidateAllocation(backend.device->allocator, impl_->vulkan()->allocation, offset,
@@ -182,14 +191,27 @@ Result<std::shared_ptr<Buffer>> Backend::CreateBuffer(const BufferDesc& desc) {
     if (HasUsage(desc.usage, BufferUsage::Vertex)) plume_desc.flags |= ::plume::RenderBufferFlag::VERTEX;
     if (HasUsage(desc.usage, BufferUsage::Index)) plume_desc.flags |= ::plume::RenderBufferFlag::INDEX;
     if (HasUsage(desc.usage, BufferUsage::Uniform)) plume_desc.flags |= ::plume::RenderBufferFlag::CONSTANT;
-    if (HasUsage(desc.usage, BufferUsage::Storage)) plume_desc.flags |= ::plume::RenderBufferFlag::STORAGE;
+    if (HasUsage(desc.usage, BufferUsage::Storage)) {
+        plume_desc.flags |= ::plume::RenderBufferFlag::STORAGE;
+#ifdef C4U_D3D12_RHI
+        if (impl_->d3d12 && desc.heap == Heap::Device) plume_desc.flags |= ::plume::RenderBufferFlag::UNORDERED_ACCESS;
+#endif
+    }
     if (HasUsage(desc.usage, BufferUsage::Texel)) plume_desc.flags |= ::plume::RenderBufferFlag::FORMATTED;
 
     auto impl = std::make_unique<Buffer::Impl>();
     impl->backend = impl_->shared_from_this();
     impl->desc = desc;
     impl->buffer = impl_->device_owner->createBuffer(plume_desc);
-    if (impl->buffer == nullptr || impl->vulkan()->vk == VK_NULL_HANDLE) {
+    bool made = false;
+    if (impl->buffer) {
+#ifdef C4U_D3D12_RHI
+        if (impl_->d3d12) made = static_cast<plume::D3D12Buffer*>(impl->buffer.get())->d3d != nullptr;
+        else
+#endif
+            made = impl->vulkan()->vk != VK_NULL_HANDLE;
+    }
+    if (!made) {
         return Error{fmt::format("buffer \"{}\" of {} bytes could not be made", desc.name, desc.size)};
     }
     if (!desc.name.empty()) {

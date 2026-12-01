@@ -31,7 +31,14 @@ void Emit2DLookup(Emitter& e) {
     e.Raw(R"glsl(
 float ShadowTexel(ivec2 p, ivec2 size, int reference) {
     if (any(lessThan(p, ivec2(0))) || any(greaterThanEqual(p, size))) return 1.0;
-    return CompareShadow(texelFetch(tex0_shadow, p, 0).r, reference);
+)glsl");
+    if (e.profile().shadow_rgba8_uint) {
+        e.Raw("    uvec4 b = texelFetch(tex0_shadow, p, 0);\n"
+              "    return CompareShadow(b.x | b.y << 8 | b.z << 16 | b.w << 24, reference);\n");
+    } else {
+        e.Raw("    return CompareShadow(texelFetch(tex0_shadow, p, 0).r, reference);\n");
+    }
+    e.Raw(R"glsl(
 }
 vec4 shadowTexture(vec2 uv, float w) {
 )glsl");
@@ -118,7 +125,16 @@ uint d = uint(clamp(depth, 0.0, 1.0) * float(0xFFFFFF));
 uint s = uint(round(clamp(shadow_tev_output.g, 0.0, 1.0) * 255.0));
 ivec2 image_coord = ivec2(gl_FragCoord.xy);
 )glsl");
-    if (e.profile().interlock) {
+    if (e.profile().shadow_rgba8_uint) {
+        e.Raw(R"glsl(
+beginInvocationInterlock();
+uvec4 b = imageLoad(shadow_buffer, image_coord);
+uint saved = b.x | b.y << 8 | b.z << 16 | b.w << 24;
+uint updated = UpdateShadow(saved, d, s);
+imageStore(shadow_buffer, image_coord, (uvec4(updated) >> uvec4(0u, 8u, 16u, 24u)) & 255u);
+endInvocationInterlock();
+)glsl");
+    } else if (e.profile().interlock) {
         e.Raw(R"glsl(
 beginInvocationInterlock();
 uint saved = imageLoad(shadow_buffer, image_coord).r;

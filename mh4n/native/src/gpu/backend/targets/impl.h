@@ -12,6 +12,10 @@
 //   * only the owning thread records on an image (the owner rule), checked with MH4N_RHI_CHECKS.
 #pragma once
 
+#ifdef C4U_D3D12_RHI
+#include "gpu/backend/core/d3d12_backend.h"
+#endif
+
 #include <atomic>
 #include <map>
 #include <memory>
@@ -62,6 +66,11 @@ struct Image::Impl {
     // Views, made on first use (indexed by ImageView).
     std::mutex view_mutex;
     std::atomic<VkImageView> views[4] = {};  // made once under view_mutex, read without it (GetView)
+#ifdef C4U_D3D12_RHI
+    std::unique_ptr<::plume::RenderTextureView> d3d12_sampled_view;
+    std::atomic<::plume::RenderTextureView*> d3d12_sampled_view_ptr{nullptr};
+    ID3D12Resource* external_d3d12 = nullptr; // one reference held while the image is wrapped
+#endif
 
     // The owner rule. `owner` is the thread that records on the image; after HandOver `pending` is set until
     // the receiving thread first records on it.
@@ -98,6 +107,9 @@ struct TouchedImage {
     ::plume::RenderTextureLayout layout = ::plume::RenderTextureLayout::UNKNOWN;
     ::plume::RenderBarrierStages stages = 0;
     bool dirty = false;
+#ifdef C4U_D3D12_RHI
+    D3D12_RESOURCE_STATES d3d12_state = D3D12_RESOURCE_STATE_COMMON;
+#endif
 };
 
 struct RecorderTargetsData {
@@ -109,6 +121,15 @@ struct RecorderTargetsData {
 };
 
 struct SetExtras;
+
+#ifdef C4U_D3D12_RHI
+bool CopyD3D12ColorBufferImage(Recorder::Impl& recorder, const Buffer& buffer, Image::Impl& image,
+                              const BufferImageRegion& region, bool to_image);
+bool CopyD3D12Images(Recorder::Impl& recorder, Image::Impl& src, Image::Impl& dst,
+                     std::span<const ImageCopyRegion> regions);
+bool ClearD3D12Image(Recorder::Impl& recorder, Image::Impl& image, const ClearValue& value, u32 mip, u32 layer);
+Result<void> SetD3D12ReadbackView(BindingSet& set, u32 binding, Image::Impl& image, ImageView view);
+#endif
 
 struct TargetsData {
     std::atomic<u64> next_image_id{1};

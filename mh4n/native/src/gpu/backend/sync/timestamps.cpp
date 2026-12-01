@@ -10,6 +10,9 @@
 
 #include "gpu/backend/sync/impl.h"
 #include "mh4n/log.h"
+#ifdef C4U_D3D12_RHI
+#include "gpu/backend/core/d3d12_backend.h"
+#endif
 
 namespace mh4n::gpu::rhi {
 
@@ -20,6 +23,12 @@ constexpr size_t kSparePools = 8;
 bool TimestampsUsable(Backend::Impl& backend, SyncData& data) {
     if (!data.timestamps_checked) {
         data.timestamps_checked = true;
+#ifdef C4U_D3D12_RHI
+        if (backend.d3d12) {
+            data.timestamps_usable = backend.caps.timestamp_period > 0.0f;
+            return data.timestamps_usable;
+        }
+#endif
         u32 count = 0;
         vkGetPhysicalDeviceQueueFamilyProperties(backend.physical_device, &count, nullptr);
         std::vector<VkQueueFamilyProperties> families(count);
@@ -33,6 +42,19 @@ bool TimestampsUsable(Backend::Impl& backend, SyncData& data) {
     return data.timestamps_usable;
 }
 
+bool QueryPoolUsable(const Backend::Impl& backend, ::plume::RenderQueryPool* pool) {
+    if (!pool) return false;
+#ifdef C4U_D3D12_RHI
+    if (backend.d3d12) {
+        const auto& dx = *static_cast<::plume::D3D12QueryPool*>(pool);
+        return dx.d3d && dx.readbackBuffer && static_cast<::plume::D3D12Buffer*>(dx.readbackBuffer.get())->d3d;
+    }
+#else
+    (void)backend;
+#endif
+    return static_cast<::plume::VulkanQueryPool*>(pool)->vk != VK_NULL_HANDLE;
+}
+
 FrameQuery* Find(SyncData& data, u64 id) {
     for (FrameQuery& frame : data.frames) {
         if (frame.id == id) {
@@ -41,6 +63,19 @@ FrameQuery* Find(SyncData& data, u64 id) {
     }
     return nullptr;
 }
+
+#ifdef C4U_D3D12_RHI
+void RecordD3D12Timestamp(Recorder::Impl& recorder, FrameQuery& frame, FrameMark mark) {
+    auto* list = static_cast<::plume::D3D12CommandList*>(recorder.list.get())->d3d;
+    auto& pool = *static_cast<::plume::D3D12QueryPool*>(frame.pool.get());
+    const u32 index = mark == FrameMark::Begin ? 0 : 1;
+    list->EndQuery(pool.d3d, D3D12_QUERY_TYPE_TIMESTAMP, index);
+    if (mark == FrameMark::End) {
+        auto* readback = static_cast<::plume::D3D12Buffer*>(pool.readbackBuffer.get())->d3d;
+        list->ResolveQueryData(pool.d3d, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, readback, 0);
+    }
+}
+#endif
 
 }  // namespace
 
@@ -125,12 +160,19 @@ void Recorder::MarkFrame(FrameMark mark) {
         } else {
             frame.pool = backend->device_owner->createQueryPool(2);
         }
-        if (frame.pool == nullptr || static_cast<::plume::VulkanQueryPool*>(frame.pool.get())->vk == VK_NULL_HANDLE) {
+        if (!QueryPoolUsable(*backend, frame.pool.get())) {
             MH4N_LOG(Error, "RHI", "rhi: MarkFrame: the query pool could not be made");
             return;
         }
-        r.list->resetQueryPool(frame.pool.get(), 0, 2);
-        r.list->writeTimestamp(frame.pool.get(), 0);
+#ifdef C4U_D3D12_RHI
+        if (backend->d3d12) {
+            RecordD3D12Timestamp(r, frame, FrameMark::Begin);
+        } else
+#endif
+        {
+            r.list->resetQueryPool(frame.pool.get(), 0, 2);
+            r.list->writeTimestamp(frame.pool.get(), 0);
+        }
         const u64 id = frame.id;
         data.current_frame = id;
         data.frames.push_back(std::move(frame));
@@ -158,7 +200,11 @@ void Recorder::MarkFrame(FrameMark mark) {
         MH4N_LOG(Warning, "RHI", "rhi: MarkFrame(End) with no frame begun: ignored");
         return;
     }
-    r.list->writeTimestamp(frame->pool.get(), 1);
+#ifdef C4U_D3D12_RHI
+    if (backend->d3d12) RecordD3D12Timestamp(r, *frame, FrameMark::End);
+    else
+#endif
+        r.list->writeTimestamp(frame->pool.get(), 1);
     frame->end_marked = true;
     const u64 id = frame->id;
     data.current_frame = 0;

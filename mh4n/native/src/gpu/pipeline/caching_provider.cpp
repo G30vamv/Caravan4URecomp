@@ -524,6 +524,10 @@ void CachingProvider::Build(std::unique_lock<std::mutex>& lock, Entry& entry, bo
         entry.state = BuildState::Failed;
         ++stats_.failures;
         ++counters_.build_failures;
+        if (stats_.failures <= 32) {
+            MH4N_LOG(Warning, kLog, "pipeline {:016x} ({}) failed: {}", entry.key.Hash(),
+                     entry.key.IsFallback() ? "fallback" : "full", entry.error);
+        }
     }
     if (async) {
         ++stats_.async_builds;

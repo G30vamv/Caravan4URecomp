@@ -73,8 +73,9 @@ void WriteVertex(int vertex, bool reverse_quaternion) {
     if (ndc_z > 0.0 && ndc_z < 0.000001) pos.z = 0.0;
     if (ndc_z < -1.0 && ndc_z > -1.00001) pos.z = -pos.w;
     if (flip_viewport != 0u) pos.y = -pos.y;
-    gl_Position = vec4(pos.xy, -pos.z, pos.w);
 )glsl";
+    glsl += inputs.flip_clip_y ? "    gl_Position = vec4(pos.x, -pos.y, -pos.z, pos.w);\n"
+                             : "    gl_Position = vec4(pos.xy, -pos.z, pos.w);\n";
     if (inputs.clip_distance) {
         glsl += "    gl_ClipDistance[0] = -pos.z;\n"
                 "    gl_ClipDistance[1] = enable_clip1 != 0u ? dot(clip_coef, pos) : 0.0;\n";

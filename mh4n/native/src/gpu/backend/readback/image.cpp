@@ -41,6 +41,11 @@ u32 TexelBytes(Format format) {
 
 Result<std::vector<u8>> Backend::ReadImage(const Image& image, u32 x, u32 y, u32 width, u32 height) {
     Image::Impl& img = image.impl();
+#ifdef C4U_D3D12_RHI
+    if (impl_->d3d12 && targets::IsDepth(img)) {
+        return Error{"ReadImage: use ReadbackToGuest for a D3D12 depth-stencil image"};
+    }
+#endif
     const u32 texel = TexelBytes(img.format);
     if (texel == 0) {
         return Error{fmt::format("ReadImage: format {} cannot be read back as rows of texels", static_cast<int>(img.format))};

@@ -31,3 +31,13 @@ mh4n_module(
 # The headers are included as "gpu/backend/core/<name>.h", rhi.h as "gpu/backend/rhi.h".
 target_include_directories(mh4n_gpu_backend_core PUBLIC "${MH4N_SRC_DIR}")
 target_compile_definitions(mh4n_gpu_backend_core PUBLIC MH4N_RHI_CHECKS=$<BOOL:${MH4N_RHI_CHECKS}>)
+
+set(C4U_D3D12_SHADER_INCLUDE_DIR "" CACHE PATH "Directory containing the DXC and SPIRV-Cross SDK headers")
+if (WIN32 AND C4U_PLUME_D3D12_DIR)
+    target_sources(mh4n_gpu_backend_core PRIVATE d3d12_backend.cpp)
+    if (C4U_D3D12_SHADER_INCLUDE_DIR)
+        target_sources(mh4n_gpu_backend_core PRIVATE d3d12_shader_compiler.cpp)
+        target_compile_definitions(mh4n_gpu_backend_core PRIVATE C4U_D3D12_SHADER_COMPILER)
+        target_include_directories(mh4n_gpu_backend_core SYSTEM PRIVATE "${C4U_D3D12_SHADER_INCLUDE_DIR}")
+    endif()
+endif()

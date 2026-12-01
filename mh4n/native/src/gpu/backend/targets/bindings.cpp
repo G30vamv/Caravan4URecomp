@@ -47,7 +47,7 @@ Result<int> CheckSlot(const BindingSet::Impl& set, u32 binding, BindingType type
 // What recording a use of `image` by a binding of the calling thread owes (see rhi.h: HandOver). The owner's
 // recorder gets the barrier that brings the image to GENERAL with its writes visible; a thread that does not own
 // the image only samples it (after a wait on the value that produced it, which is the caller's).
-Result<void> PrepareUse(Image::Impl& image) {
+Result<void> PrepareUse(Image::Impl& image, [[maybe_unused]] bool storage = false) {
     Backend::Impl& backend = *image.backend;
     const std::thread::id thread = std::this_thread::get_id();
     Recorder::Impl* recorder = OpenRecorder(backend, thread);
@@ -67,6 +67,17 @@ Result<void> PrepareUse(Image::Impl& image) {
     if (mine) {
         if (recorder != nullptr) {
             Acquire(*recorder, image);  // takes over a handed-over image and adds its wait to the recorder
+#ifdef C4U_D3D12_RHI
+            if (backend.d3d12) {
+                const auto& texture = *static_cast<::plume::D3D12Texture*>(image.texture.get());
+                const auto layout = storage ? ::plume::RenderTextureLayout::GENERAL
+                                            : ::plume::RenderTextureLayout::SHADER_READ;
+                if (texture.layout != layout || image.dirty) {
+                    Transition(*recorder, image, layout);
+                }
+                return {};
+            }
+#endif
             Normalize(*recorder, image);
         }
         return Result<void>{};
@@ -74,7 +85,11 @@ Result<void> PrepareUse(Image::Impl& image) {
 #if MH4N_RHI_CHECKS
     if (image.open_pass_in != nullptr) {
         ReportOwnerRuleBreach(OwnerRule::ForeignThread, "a thread sampled an image that is an attachment of an open pass");
-    } else if (image.vulkan()->textureLayout != ::plume::RenderTextureLayout::GENERAL) {
+    } else if (
+#ifdef C4U_D3D12_RHI
+        !backend.d3d12 &&
+#endif
+        image.vulkan()->textureLayout != ::plume::RenderTextureLayout::GENERAL) {
         ReportOwnerRuleBreach(OwnerRule::ForeignThread,
                               "a thread sampled an image that its owner has not settled in GENERAL (a pass left open at "
                               "Submit, a depth target): touch it on the owning thread first");
@@ -87,7 +102,66 @@ Result<void> PrepareUse(Image::Impl& image) {
     return static_cast<::plume::VulkanDescriptorSet*>(set.set.get());
 }
 
+#ifdef C4U_D3D12_RHI
+Result<void> SetD3D12SampledImage(BindingSet::Impl& bindings, u32 slot, Image::Impl& image, ImageView view,
+                                 bool prepare = true) {
+    const bool depth = IsDepth(image);
+    const bool stencil = view == ImageView::Stencil;
+    const bool shadow = view == ImageView::ShadowStorage;
+    if ((shadow && !image.shadow_source) || (view == ImageView::Depth && !depth) || (stencil && !HasStencil(image))) {
+        return Error{"the D3D12 image has no such view"};
+    }
+    if (prepare) {
+        if (auto prepared = PrepareUse(image); !prepared.ok()) return prepared;
+    }
+    const u32 index = bindings.descriptor_indices[slot];
+    auto& set = *static_cast<::plume::D3D12DescriptorSet*>(bindings.set.get());
+    auto& texture = *static_cast<::plume::D3D12Texture*>(image.texture.get());
+    if (depth || shadow) {
+        D3D12_SHADER_RESOURCE_VIEW_DESC desc{};
+        desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        desc.Shader4ComponentMapping = stencil
+            ? D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(1, 0, 2, 3) : D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        if (shadow) desc.Format = DXGI_FORMAT_R8G8B8A8_UINT;
+        else if (stencil) desc.Format = image.format == Format::D24S8 ? DXGI_FORMAT_X24_TYPELESS_G8_UINT
+                                                                    : DXGI_FORMAT_X32_TYPELESS_G8X24_UINT;
+        else if (image.format == Format::D24S8) desc.Format = DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+        else if (image.format == Format::D16Unorm) desc.Format = DXGI_FORMAT_R16_UNORM;
+        else if (image.format == Format::D32Float) desc.Format = DXGI_FORMAT_R32_FLOAT;
+        else desc.Format = DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+        desc.Texture2D.MipLevels = image.mip_levels;
+        desc.Texture2D.PlaneSlice = stencil ? 1 : 0;
+        set.setSRV(index, texture.d3d, &desc);
+        return {};
+    }
+    auto* native_view = image.d3d12_sampled_view_ptr.load(std::memory_order_acquire);
+    if (!native_view) {
+        std::lock_guard lock(image.view_mutex);
+        if (!image.d3d12_sampled_view) {
+            auto desc = image.cube ? ::plume::RenderTextureViewDesc::TextureCube(texture.desc.format)
+                                   : ::plume::RenderTextureViewDesc::Texture2D(texture.desc.format);
+            desc.arraySize = image.layers;
+            desc.mipLevels = image.mip_levels;
+            image.d3d12_sampled_view = texture.createTextureView(desc);
+        }
+        native_view = image.d3d12_sampled_view.get();
+        image.d3d12_sampled_view_ptr.store(native_view, std::memory_order_release);
+    }
+    if (!native_view) return Error{"the D3D12 sampled view could not be made"};
+    set.setTexture(index, &texture, ::plume::RenderTextureLayout::SHADER_READ, native_view);
+    return {};
+}
+#endif
+
 }  // namespace
+
+#ifdef C4U_D3D12_RHI
+Result<void> SetD3D12ReadbackView(BindingSet& set, u32 binding, Image::Impl& image, ImageView view) {
+    auto slot = CheckSlot(set.impl(), binding, BindingType::SampledImage, "sampled image");
+    if (!slot.ok()) return Error{slot.error()};
+    return SetD3D12SampledImage(set.impl(), static_cast<u32>(*slot), image, view, false);
+}
+#endif
 
 Result<void> PrepareSampledImage(const Image& image) {
     return PrepareUse(image.impl());
@@ -97,6 +171,9 @@ Result<void> BindingSet::SetSampledImage(u32 binding, const Image& image, ImageV
     Result<int> slot = CheckSlot(*impl_, binding, BindingType::SampledImage, "sampled image");
     if (!slot.ok()) return Error{slot.error()};
     Image::Impl& img = image.impl();
+#ifdef C4U_D3D12_RHI
+    if (impl_->backend->d3d12) return SetD3D12SampledImage(*impl_, static_cast<u32>(*slot), img, view);
+#endif
     const VkImageView vk_view = GetView(img, view);
     if (vk_view == VK_NULL_HANDLE) return Error{fmt::format("binding {}: the image has no such view", binding)};
     if (Result<void> use = PrepareUse(img); !use.ok()) return use;
@@ -114,6 +191,18 @@ Result<void> BindingSet::SetStorageImage(u32 binding, const Image& image, ImageV
     if (view != ImageView::ShadowStorage || !img.HasStorageUsage()) {
         return Error{fmt::format("binding {}: only a shadow source's ShadowStorage view is a storage image", binding)};
     }
+#ifdef C4U_D3D12_RHI
+    if (impl_->backend->d3d12) {
+        if (auto prepared = PrepareUse(img, true); !prepared.ok()) return prepared;
+        auto& set = *static_cast<::plume::D3D12DescriptorSet*>(impl_->set.get());
+        auto& texture = *static_cast<::plume::D3D12Texture*>(img.texture.get());
+        D3D12_UNORDERED_ACCESS_VIEW_DESC desc{};
+        desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+        desc.Format = DXGI_FORMAT_R8G8B8A8_UINT;
+        set.setUAV(impl_->descriptor_indices[*slot], texture.d3d, &desc);
+        return {};
+    }
+#endif
     const VkImageView vk_view = GetView(img, view);
     if (vk_view == VK_NULL_HANDLE) return Error{fmt::format("binding {}: the storage view could not be made", binding)};
     if (Result<void> use = PrepareUse(img); !use.ok()) return use;
@@ -127,6 +216,17 @@ Result<void> BindingSet::SetStorageImage(u32 binding, const Image& image, ImageV
 Result<void> BindingSet::SetImagesAndSamplers(std::span<const ImageWrite> images, std::span<const SamplerWrite> samplers) {
     constexpr size_t kMax = 16;
     if (images.size() + samplers.size() > kMax) return Error{"SetImagesAndSamplers: more than 16 bindings"};
+#ifdef C4U_D3D12_RHI
+    if (impl_->backend->d3d12) {
+        for (const auto& write : images) {
+            if (auto result = SetSampledImage(write.binding, *write.image, write.view); !result.ok()) return result;
+        }
+        for (const auto& write : samplers) {
+            if (auto result = SetSampler(write.binding, *write.sampler); !result.ok()) return result;
+        }
+        return {};
+    }
+#endif
     ::plume::VulkanDescriptorSet* set = Plume(*impl_);
     std::array<VkDescriptorImageInfo, kMax> infos{};
     std::array<VkWriteDescriptorSet, kMax> writes{};
@@ -176,6 +276,15 @@ Result<std::shared_ptr<BindingSet>> MakeKeptBindingSet(Backend& backend, const B
 Result<void> BindingSet::SetSampler(u32 binding, const Sampler& sampler) {
     Result<int> slot = CheckSlot(*impl_, binding, BindingType::Sampler, "sampler");
     if (!slot.ok()) return Error{slot.error()};
+#ifdef C4U_D3D12_RHI
+    if (impl_->backend->d3d12) {
+        const auto& dx = *static_cast<const ::plume::D3D12Sampler*>(sampler.impl().sampler.get());
+        impl_->samplers->descriptors[impl_->descriptor_indices[*slot]] = dx.samplerDesc;
+        impl_->samplers->table.reset();
+        ++impl_->d3d12_binding_revision;
+        return {};
+    }
+#endif
     Plume(*impl_)->setSampler(static_cast<u32>(*slot), sampler.impl().sampler.get());
     return Result<void>{};
 }
@@ -192,6 +301,14 @@ Result<void> BindingSet::SetTexelBuffer(u32 binding, const Buffer& buffer, Forma
         return Error{fmt::format("binding {}: {} elements are above the device's limit {}", binding, buffer.Size() / texel,
                                  impl_->backend->caps.max_texel_buffer_elements)};
     }
+#ifdef C4U_D3D12_RHI
+    if (impl_->backend->d3d12) {
+        auto& native = *static_cast<::plume::D3D12Buffer*>(buffer.impl().buffer.get());
+        const auto native_view = native.createBufferFormattedView(core::ToPlumeFormat(format));
+        impl_->set->setBuffer(impl_->descriptor_indices[*slot], &native, buffer.Size(), nullptr, native_view.get());
+        return {};
+    }
+#endif
     SetExtras* extras = nullptr;
     {
         TargetsData& data = Data(*impl_->backend);
@@ -323,7 +440,7 @@ Result<BindingSet*> BindingArena::Acquire(const BindingSetDesc& desc) {
             auto entry = std::make_unique<ArenaEntry>();
             entry->set = *made;
             entry->extras = std::make_unique<SetExtras>();
-            entry->extras->device = backend.device->vk;
+            if (backend.device) entry->extras->device = backend.device->vk;
             {
                 TargetsData& data = Data(backend);
                 std::lock_guard registry(data.registry_mutex);

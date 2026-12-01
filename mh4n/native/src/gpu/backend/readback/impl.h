@@ -22,6 +22,9 @@ struct ReadbackData {
     std::mutex mutex;
     Kind kinds[3];  // 0 colour, 1 depth, 2 depth and stencil
     std::shared_ptr<Buffer> output;   // Readback heap, storage
+#ifdef C4U_D3D12_RHI
+    std::shared_ptr<Buffer> staging;  // mapped D3D12 copy of the device-heap UAV
+#endif
     std::shared_ptr<Buffer> params;   // Upload heap, uniform
 };
 

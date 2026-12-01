@@ -10,6 +10,9 @@
 #include <fmt/format.h>
 
 #include "gpu/backend/core/impl.h"
+#ifdef C4U_D3D12_RHI
+#include "gpu/backend/core/d3d12_backend.h"
+#endif
 #include "gpu/backend/driver_hooks.h"
 #include "mh4n/log.h"
 #include "mh4n/spirv_target.h"
@@ -75,6 +78,7 @@ Probe ProbePhysicalDevice(VkPhysicalDevice device, u32 index, VkSurfaceKHR surfa
     caps.device_name = props.deviceName;
     caps.api_version = props.apiVersion;
     caps.vendor_id = props.vendorID;
+    caps.integrated_gpu = props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
     caps.timestamp_period = props.limits.timestampPeriod;
     caps.max_texel_buffer_elements = props.limits.maxTexelBufferElements;
     caps.uniform_buffer_offset_alignment = static_cast<u32>(props.limits.minUniformBufferOffsetAlignment);
@@ -266,6 +270,9 @@ void ApplyMask(Capabilities& caps, CapabilityMask mask) {
 // ---- Backend::Impl -------------------------------------------------------------------------------
 
 Backend::Impl::~Impl() {
+#ifdef C4U_D3D12_RHI
+    if (d3d12) WaitFor(last_submitted.load());
+#endif
     if (device != nullptr && device->vk != VK_NULL_HANDLE) {
         vkDeviceWaitIdle(device->vk);
     }
@@ -296,6 +303,19 @@ bool Backend::HasSurface() const {
 }
 Backend::MemoryUse Backend::Memory() const {
     MemoryUse use;
+#ifdef C4U_D3D12_RHI
+    if (impl_->d3d12) {
+        D3D12MA::Budget local{}, shared{};
+        impl_->d3d12->device->allocator->GetBudget(&local, &shared);
+        for (const auto* budget : {&local, &shared}) {
+            use.block_bytes += budget->Stats.BlockBytes;
+            use.allocation_bytes += budget->Stats.AllocationBytes;
+            use.blocks += budget->Stats.BlockCount;
+            use.allocations += budget->Stats.AllocationCount;
+        }
+        return use;
+    }
+#endif
     if (impl_->device == nullptr || impl_->device->allocator == VK_NULL_HANDLE) {
         return use;
     }
@@ -347,6 +367,13 @@ void Backend::ReserveImageMemory(u64 bytes) const {
 }
 
 u64 Backend::FreeImageMemory() const {
+#ifdef C4U_D3D12_RHI
+    if (impl_->d3d12) {
+        D3D12MA::Budget local{};
+        impl_->d3d12->device->allocator->GetBudget(&local, nullptr);
+        return local.BudgetBytes > local.UsageBytes ? local.BudgetBytes - local.UsageBytes : 0;
+    }
+#endif
     if (impl_->device == nullptr || impl_->device->allocator == VK_NULL_HANDLE) {
         return 0;
     }
@@ -375,6 +402,9 @@ namespace {
 // destructor of Impl would have used; a slot made again later (an object that outlives the handle) is made empty on first use.
 void ReleaseWithLastHandle(Backend* backend) {
     Backend::Impl& impl = backend->impl();
+#ifdef C4U_D3D12_RHI
+    if (impl.d3d12) backend->WaitIdle();
+#endif
     if (impl.device != nullptr && impl.device->vk != VK_NULL_HANDLE) {
         vkDeviceWaitIdle(impl.device->vk);
     }
@@ -442,7 +472,7 @@ Result<std::shared_ptr<Backend>> CreateBackend(std::shared_ptr<Instance> instanc
     if (instance == nullptr) {
         return Error{"CreateBackend: no instance"};
     }
-    ::plume::VulkanInterface* interface = instance->impl().vulkan();
+    ::plume::VulkanInterface* render_interface = instance->impl().vulkan();
     const VkSurfaceKHR surface = VulkanSurface(options.surface);
 
     Result<CapabilityMask> combined = core::CombineMasks(std::getenv("MH4N_RHI_MASK"), options.mask);
@@ -453,10 +483,10 @@ Result<std::shared_ptr<Backend>> CreateBackend(std::shared_ptr<Instance> instanc
 
     // Every physical device, in the order of vkEnumeratePhysicalDevices on the instance.
     u32 count = 0;
-    vkEnumeratePhysicalDevices(interface->instance, &count, nullptr);
+    vkEnumeratePhysicalDevices(render_interface->instance, &count, nullptr);
     std::vector<VkPhysicalDevice> devices(count);
     if (count > 0) {
-        vkEnumeratePhysicalDevices(interface->instance, &count, devices.data());
+        vkEnumeratePhysicalDevices(render_interface->instance, &count, devices.data());
         devices.resize(count);
     }
     if (devices.empty()) {
@@ -506,6 +536,10 @@ Result<std::shared_ptr<Backend>> CreateBackend(std::shared_ptr<Instance> instanc
     wanted_features.imageCubeArray = VK_TRUE;
     wanted_features.logicOp = mask.Has(Cap::LogicOp) ? VK_FALSE : VK_TRUE;
     wanted_features.textureCompressionBC = mask.Has(Cap::Bc7) ? VK_FALSE : VK_TRUE;
+    if (options.storage_images_without_format) {
+        wanted_features.shaderStorageImageReadWithoutFormat = probe.features.shaderStorageImageReadWithoutFormat;
+        wanted_features.shaderStorageImageWriteWithoutFormat = probe.features.shaderStorageImageWriteWithoutFormat;
+    }
     extras.coreFeatures = wanted_features;
     std::vector<std::string> extensions = {
         VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME,
@@ -559,7 +593,7 @@ Result<std::shared_ptr<Backend>> CreateBackend(std::shared_ptr<Instance> instanc
         MH4N_LOG(Info, "RHI", "rhi: the queues' global priority asked: {} ({})", env, extras.queueGlobalPriority);
     }
 
-    std::unique_ptr<::plume::RenderDevice> device_owner = interface->createDeviceEx(std::string(), extras);
+    std::unique_ptr<::plume::RenderDevice> device_owner = render_interface->createDeviceEx(std::string(), extras);
     if (device_owner == nullptr) {
         return Error{fmt::format("cannot make the device {} ({}): {}", probe.candidate.index, probe.candidate.Label(),
                                  failure.empty() ? "unknown failure" : failure)};
@@ -701,6 +735,10 @@ Result<std::shared_ptr<Backend>> CreateBackend(std::shared_ptr<Instance> instanc
     }
     OneCompileAtATime(c);
 
+    return core::AdoptBackend(std::move(impl));
+}
+
+std::shared_ptr<Backend> core::AdoptBackend(std::shared_ptr<Backend::Impl> impl) {
     return std::shared_ptr<Backend>(new Backend(std::move(impl)), ReleaseWithLastHandle);
 }
 

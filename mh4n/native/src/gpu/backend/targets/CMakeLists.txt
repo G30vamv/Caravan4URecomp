@@ -14,3 +14,6 @@ mh4n_module(
     DEPENDS
         mh4n_gpu_backend_core
 )
+if (WIN32 AND C4U_PLUME_D3D12_DIR)
+    target_sources(mh4n_gpu_backend_targets PRIVATE d3d12_transfers.cpp)
+endif()

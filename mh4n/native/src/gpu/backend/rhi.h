@@ -198,6 +198,9 @@ struct Capabilities {
     // ---- the bits the mask can turn off ----
     bool d24s8 = false;
     bool interlock = false;
+    bool shadow_rgba8_uint = false; // integer RGBA8 views of the packed PICA shadow buffer
+    bool dynamic_stencil_masks = true;
+    bool geometry_flips_clip_y = false;
     bool index_uint8 = false;
     bool custom_border_color = false;
     bool triangle_fans = false;
@@ -243,6 +246,7 @@ struct Capabilities {
     u32 max_uniform_buffer_range = 0;
     u32 max_storage_buffer_range = 0;
     u32 vendor_id = 0;
+    bool integrated_gpu = false;
     u32 device_index = 0;                   // the device's index in the instance's enumeration order
     CapabilityMask masked;                  // the bits that were turned off (BackendOptions::mask plus MH4N_RHI_MASK)
 
@@ -364,6 +368,9 @@ struct BackendOptions {
 
     // Capability bits to turn off, together with MH4N_RHI_MASK (a comma list of bit names, or "all").
     CapabilityMask mask;
+
+    // Enable unformatted storage-image operations for the optional FidelityFX Vulkan pipelines.
+    bool storage_images_without_format = false;
 };
 
 // ---- Formats (N2-27 owns QueryFormat and ChooseFormat; the enumeration is part of the interface) ----
@@ -539,6 +546,7 @@ enum class BindingType : u8 {
 struct BindingSlot {
     u32 binding = 0;  // the shader's binding number
     BindingType type = BindingType::UniformBuffer;
+    bool read_only = false; // selects an SRV for storage buffers on D3D12
     bool operator==(const BindingSlot&) const = default;
 };
 
@@ -741,6 +749,8 @@ struct GraphicsPipelineDesc {
     // stages, as long as an id means the same thing in each module that declares it. Creation fails, with a
     // message, when an id appears twice. Compute pipelines take none.
     std::vector<SpecConstant> specialization;
+    u8 stencil_read_mask = 0xff;  // baked when the backend has no dynamic stencil masks
+    u8 stencil_write_mask = 0xff;
 };
 
 struct ComputePipelineDesc {
@@ -997,6 +1007,7 @@ public:
     // reading while it is shown; MODIFIED for the Windows port).
     void CopyImageToBuffer(const Image& src, Buffer& dst, std::span<const BufferImageRegion> regions, bool keep_general = false);
     void BeginTargetPass(const TargetPassDesc& pass);
+    void ClearColorRects(std::span<const Rect> rectangles, const std::array<float, 4>& rgba);
     // Ends the open pass, copies every mip of the whole target into a twin (made once per target and
     // kept; the twin has the target's format, size and mips and inherits `shadow_source`) and returns
     // the twin for sampling; the next draw begins a new pass that loads (X6).

@@ -24,6 +24,17 @@
 #include "swapchain/present_log.h"
 #include "swapchain/vk_swapchain.h"
 #include "mh4n/host_thread_name.h"
+#ifdef C4U_D3D12_RHI
+#include <array>
+#include "gpu/backend/d3d12_access.h"
+#include "swapchain/dxgi_swapchain.h"
+#endif
+#ifdef C4U_FIDELITYFX_EXPERIMENT
+#include "swapchain/fsr_frame_generation.h"
+#ifdef C4U_D3D12_RHI
+#include "swapchain/fsr_frame_generation_d3d12.h"
+#endif
+#endif
 
 namespace mh4n::swapchain {
 
@@ -105,7 +116,30 @@ struct Presenter::Impl {
 
     // ---- the present thread's own ------------------------------------------------------------------------------------
     std::unique_ptr<present::Compositor> compositor;
+#ifdef C4U_FIDELITYFX_EXPERIMENT
+    std::unique_ptr<detail::FsrFrameGeneration> frame_generation;
+    std::shared_ptr<const void> previous_top;
+    u64 previous_top_value = 0;
+    u64 previous_top_us = 0;
+    std::weak_ptr<const void> presented_top;
+    u64 presented_top_value = 0;
+    double frame_interval_us = 0;
+    bool reset_interpolation = true;
+#ifdef C4U_D3D12_RHI
+    std::unique_ptr<detail::FsrFrameGenerationD3D12> dxgi_fg;
+    std::shared_ptr<rhi::Image> dxgi_fg_input, dxgi_fg_output;
+    std::shared_ptr<const void> dxgi_fg_direct_input;
+    rhi::TimelineValue dxgi_fg_last_use = 0;
+    bool dxgi_fg_failed = false;
+    bool dxgi_occluded = false;
+#endif
+#endif
     std::unique_ptr<detail::VkSwapchain> sc;
+#ifdef C4U_D3D12_RHI
+    std::unique_ptr<detail::DxgiSwapchain> dxgi;
+    std::array<std::shared_ptr<rhi::Image>, detail::DxgiSwapchain::BufferCount> dxgi_images;
+    std::array<rhi::TimelineValue, detail::DxgiSwapchain::BufferCount> dxgi_used{};
+#endif
     bool needs_recreate = false;
     u32 made_for_w = 0, made_for_h = 0;
     std::shared_ptr<rhi::Image> offscreen;
@@ -142,7 +176,7 @@ struct Presenter::Impl {
         vsync = options.vsync;
         want_w = target.width;
         want_h = target.height;
-        if (!target.IsOffscreen()) {
+        if (target.surface) {
             surface = rhi::VulkanSurface(target.surface);
         }
     }
@@ -270,6 +304,9 @@ struct Presenter::Impl {
 
     // Tries to make the swapchain for the request; false (and the frame dropped by the caller) when it cannot be made now.
     bool MakeSwapchain(bool want_vsync, u32 width, u32 height, bool first) {
+#ifdef C4U_D3D12_RHI
+        if (target.native_window) return MakeDxgi(width, height);
+#endif
         if (sc != nullptr) {
             sc->Destroy();
             sc.reset();
@@ -305,6 +342,83 @@ struct Presenter::Impl {
         }
         return true;
     }
+
+#ifdef C4U_D3D12_RHI
+    bool MakeDxgi(u32 width, u32 height) {
+        HRESULT status = S_OK;
+        if (!dxgi) {
+            const auto handles = rhi::d3d12::NativeHandles(*backend);
+            dxgi = detail::DxgiSwapchain::Create(*handles.queue, static_cast<HWND>(target.native_window), width, height,
+                                                  status);
+        } else {
+            backend->WaitIdle();
+            dxgi_images = {};
+            dxgi_used = {};
+            status = dxgi->Resize(width, height);
+        }
+        if (FAILED(status)) {
+            first_error = fmt::format("DXGI error 0x{:08x}", static_cast<u32>(status));
+            return false;
+        }
+        made_for_w = width;
+        made_for_h = height;
+        WithStats([&](Stats& s) {
+            ++s.swapchain_creations;
+            s.extent_width = width;
+            s.extent_height = height;
+        });
+        MH4N_LOG(Info, kLog, "DXGI swapchain {}x{}, {} images", width, height, detail::DxgiSwapchain::BufferCount);
+        return true;
+    }
+
+    bool PresentDxgi(const Work& work, PendingRow& out, [[maybe_unused]] bool generated = false) {
+        if ((made_for_w != work.width || made_for_h != work.height) && !MakeDxgi(work.width, work.height)) {
+            return false;
+        }
+        if (!dxgi) return false;
+        if (work.vsync) {
+            HRESULT ready;
+            do {
+                if (StopFlag()) return false;
+                ready = dxgi->WaitForFrame(16);
+            } while (ready == DXGI_ERROR_WAIT_TIMEOUT);
+            if (FAILED(ready)) return false;
+        }
+        const auto index = dxgi->BackBufferIndex();
+        backend->WaitIdle(dxgi_used[index]);
+        auto& image = dxgi_images[index];
+        if (!image) {
+            auto wrapped = rhi::d3d12::WrapBackBuffer(*backend, dxgi->BackBuffer());
+            if (!wrapped.ok()) {
+                MH4N_LOG(Error, kLog, "DXGI back buffer: {}", wrapped.error());
+                return false;
+            }
+            image = std::move(*wrapped);
+        }
+        dxgi_used[index] = ComposeInto(*image, work.width, work.height, work, out.row, [&](rhi::Recorder& recorder) {
+            recorder.PrepareForPresent(*image);
+        });
+#ifdef C4U_FIDELITYFX_EXPERIMENT
+        if (generated) dxgi_fg_last_use = dxgi_used[index];
+#endif
+        // DXGI presentation can wait on the display. Game threads can continue submitting to the direct queue.
+        const HRESULT status = dxgi->Present(work.vsync);
+#ifdef C4U_FIDELITYFX_EXPERIMENT
+        dxgi_occluded = status == DXGI_STATUS_OCCLUDED;
+#endif
+        if (FAILED(status)) {
+            if (!create_error_logged) {
+                create_error_logged = true;
+                MH4N_LOG(Error, kLog, "DXGI Present failed: 0x{:08x}", static_cast<u32>(status));
+            }
+            return false;
+        }
+        create_error_logged = false;
+        out.row.presented_us = NowUs();
+        out.present_id = next_present_id++;
+        return true;
+    }
+#endif
 
     enum class Wake : u8 { Frame, Idle, Stop };
 
@@ -386,6 +500,16 @@ struct Presenter::Impl {
             if (work.redraw) {
                 ++stats.redraws;
             }
+#ifdef C4U_FIDELITYFX_EXPERIMENT
+            if (options.frame_generation && !work.redraw && work.frame.top && work.frame.top->IsBackendImage()) {
+                const auto& top = *work.frame.top;
+                if (top.image != presented_top.lock() || top.timeline_value != presented_top_value) {
+                    ++stats.rendered_presented;
+                    presented_top = top.image;
+                    presented_top_value = top.timeline_value;
+                }
+            }
+#endif
         }
         pending.push_back(std::move(done));
     }
@@ -497,7 +621,182 @@ struct Presenter::Impl {
         }
     }
 
+#ifdef C4U_FIDELITYFX_EXPERIMENT
+#ifdef C4U_D3D12_RHI
+    std::optional<present::ScreenImage> InterpolateDxgi(const present::ScreenImage& top, u32 width, u32 height,
+                                                        float elapsed_ms, bool reset) {
+        if (dxgi_fg_failed || width < 256 || height < 128) return std::nullopt;
+        if (dxgi_fg_last_use) backend->WaitIdle(dxgi_fg_last_use);
+        dxgi_fg_direct_input.reset();
+        if (!dxgi_fg || dxgi_fg_output->Width() != width || dxgi_fg_output->Height() != height) {
+            dxgi_fg_output.reset();
+            dxgi_fg_input.reset();
+            auto handles = rhi::d3d12::NativeHandles(*backend);
+            dxgi_fg = detail::FsrFrameGenerationD3D12::Create(*handles.device, width, height);
+            if (!dxgi_fg) {
+                MH4N_LOG(Warning, kLog, "FidelityFX D3D12 initialization failed; rendered frames remain active");
+                dxgi_fg_failed = true;
+                return std::nullopt;
+            }
+            auto output = rhi::d3d12::WrapComputeOutput(*backend, &dxgi_fg->Output());
+            if (!output.ok()) {
+                MH4N_LOG(Warning, kLog, "FidelityFX D3D12 output: {}", output.error());
+                dxgi_fg_failed = true;
+                return std::nullopt;
+            }
+            dxgi_fg_output = std::move(*output);
+            MH4N_LOG(Info, kLog, "FidelityFX D3D12 frame generation active at {}x{}", width, height);
+            reset = true;
+        }
+
+        const auto* source = static_cast<const rhi::Image*>(top.image.get());
+        const bool already_upright = top.orientation == present::Orientation::Upright && !top.region.x && !top.region.y &&
+            source->Width() == width && source->Height() == height && source->GetFormat() == rhi::Format::Rgba8Unorm;
+        if (!already_upright && !dxgi_fg_input) {
+            auto input = backend->CreateImage({.format = rhi::Format::Rgba8Unorm, .width = width, .height = height,
+                                               .name = "FidelityFX D3D12 input"});
+            if (!input.ok()) {
+                MH4N_LOG(Warning, kLog, "FidelityFX D3D12 input: {}", input.error());
+                dxgi_fg_failed = true;
+                return std::nullopt;
+            }
+            dxgi_fg_input = std::move(*input);
+        }
+
+        auto recorder = backend->BeginRecording();
+        present::ComposeResult composed;
+        const rhi::Image* input = source;
+        if (!already_upright) {
+            present::DisplayFrame color;
+            color.top = top;
+            sl::Layout layout{};
+            layout.width = width;
+            layout.height = height;
+            layout.top_shown = true;
+            layout.top = {0, 0, width, height};
+            composed = compositor->Compose(recorder, *dxgi_fg_input, color, layout, {.linear_filter = true});
+            if (!composed.drawn) {
+                reset_interpolation = true;
+                return std::nullopt;
+            }
+            input = dxgi_fg_input.get();
+        } else {
+            dxgi_fg_direct_input = top.image;
+            if (top.timeline_value) composed.waits.push_back({top.timeline_value, rhi::Stage::ComputeShader});
+        }
+        rhi::d3d12::PrepareComputeInput(recorder, *const_cast<rhi::Image*>(input));
+        const auto result = dxgi_fg->Record(*rhi::d3d12::CommandList(recorder), *rhi::d3d12::NativeImage(*input),
+                                            elapsed_ms, reset);
+        dxgi_fg_last_use = compositor->Submit(std::move(recorder), std::move(composed));
+        if (result == detail::FsrFrameGenerationD3D12::Result::Failed) {
+            MH4N_LOG(Warning, kLog, "FidelityFX D3D12 dispatch failed; rendered frames remain active");
+            dxgi_fg_failed = true;
+            return std::nullopt;
+        }
+        if (result != detail::FsrFrameGenerationD3D12::Result::Generated) return std::nullopt;
+        rhi::d3d12::MarkComputeOutputCommon(*dxgi_fg_output);
+        present::ScreenImage image;
+        image.image = dxgi_fg_output;
+        image.region = {0, 0, width, height};
+        image.width = width;
+        image.height = height;
+        image.timeline_value = dxgi_fg_last_use;
+        return image;
+    }
+#endif
+
+    std::pair<u32, u32> FrameGenerationSize(const Work& work, const present::ScreenImage& top) const {
+        LayoutRequest request = layout_source();
+        request.inputs.window_w = work.width;
+        request.inputs.window_h = work.height;
+        const sl::Layout computed = sl::Compute(request.inputs);
+        if (!computed.top_shown) return {0, 0};
+        u32 width = std::min(top.ScaledWidth(), computed.top.Width());
+        u32 height = std::min(top.ScaledHeight(), computed.top.Height());
+        if (backend->Caps().integrated_gpu && (width > 1920 || height > 1080)) {
+            const double scale = std::min(1920.0 / width, 1080.0 / height);
+            width = static_cast<u32>(width * scale);
+            height = static_cast<u32>(height * scale);
+        }
+        return {width & ~1u, height & ~1u};
+    }
+
+    void TryPresentGenerated(const Work& work) {
+        if (!options.frame_generation || work.redraw || !work.frame.top || !work.frame.top->IsBackendImage()) return;
+#ifdef C4U_D3D12_RHI
+        if (dxgi && dxgi_occluded) return;
+#endif
+        const auto& top = *work.frame.top;
+        if (top.image == previous_top && top.timeline_value == previous_top_value) return;
+        previous_top = top.image;
+        previous_top_value = top.timeline_value;
+        const u64 elapsed = work.published_us - std::exchange(previous_top_us, work.published_us);
+        if (elapsed == 0 || elapsed > 60'000) {
+            frame_interval_us = 0;
+            reset_interpolation = true;
+            return;
+        }
+        frame_interval_us = frame_interval_us == 0 ? static_cast<double>(elapsed)
+                                                   : (3 * frame_interval_us + static_cast<double>(elapsed)) / 4;
+        double hz;
+        {
+            std::lock_guard lock(log_mutex);
+            hz = refresh_hz.value_or(0);
+        }
+        // Leave room for intermediate presents within the display refresh budget without blocking vsync.
+        const double min_interval_factor = work.vsync ? 1'850'000.0 : 1'100'000.0;
+        if (hz < 59 || frame_interval_us * hz < min_interval_factor) {
+            reset_interpolation = true;
+            return;
+        }
+        const auto [fg_w, fg_h] = FrameGenerationSize(work, top);
+        if (fg_w < 256 || fg_h < 128) {
+            reset_interpolation = true;
+            return;
+        }
+        const bool reset = std::exchange(reset_interpolation, false);
+        const float elapsed_ms = static_cast<float>(elapsed) / 1000.f;
+        std::optional<present::ScreenImage> image;
+#ifdef C4U_D3D12_RHI
+        if (dxgi) image = InterpolateDxgi(top, fg_w, fg_h, elapsed_ms, reset);
+        else
+#endif
+        {
+            if (!frame_generation) frame_generation = std::make_unique<detail::FsrFrameGeneration>(*backend, *compositor);
+            image = frame_generation->Interpolate(top, fg_w, fg_h, elapsed_ms, reset);
+        }
+        if (!image) return;
+
+        Work interpolated = work;
+        interpolated.frame.top = *image;
+        PendingRow generated;
+        const bool shown =
+#ifdef C4U_D3D12_RHI
+            dxgi ? PresentDxgi(interpolated, generated, true) :
+#endif
+            PresentOne(interpolated, generated, true);
+        if (!shown) return;
+        WithStats([](Stats& s) { ++s.generated; });
+        pending.push_back(std::move(generated));
+        const u64 delay_us = std::min<u64>(static_cast<u64>(frame_interval_us / 2), 20'000);
+        std::unique_lock lock(m);
+        cv.wait_for(lock, std::chrono::microseconds(delay_us), [&] {
+            return StopFlag() || minimised || want_w != work.width || want_h != work.height || mailbox.Has();
+        });
+    }
+#endif
+
     bool PresentToWindow(const Work& work, PendingRow& out) {
+#ifdef C4U_FIDELITYFX_EXPERIMENT
+        TryPresentGenerated(work);
+#endif
+#ifdef C4U_D3D12_RHI
+        if (dxgi) return PresentDxgi(work, out);
+#endif
+        return PresentOne(work, out, false);
+    }
+
+    bool PresentOne(const Work& work, PendingRow& out, bool generated) {
         for (int attempt = 0; attempt < kAttempts; ++attempt) {
             if (StopFlag()) {
                 return false;
@@ -578,7 +877,7 @@ struct Presenter::Impl {
                 WithStats([](Stats& s) { ++s.suboptimal; });
                 needs_recreate = true;
             }
-            if (choice.kind == DisplayTimeKind::PresentWait) {
+            if (choice.kind == DisplayTimeKind::PresentWait && !generated) {
                 out.row.displayed_us = WaitDisplayed(present_id);
             }
             return true;
@@ -644,10 +943,10 @@ struct Presenter::Impl {
                 const auto found = timing_ns.find(static_cast<uint32_t>(head.present_id));
                 if (found != timing_ns.end()) {
                     const u64 us = found->second / 1000;
-                    const u64 near = head.row.presented_us;
+                    const u64 queue_time = head.row.presented_us;
                     // The extension's times are in the platform's presentation clock; they are taken to be the steady
                     // clock's (CLOCK_MONOTONIC), and a time a second away from the present call is not believed.
-                    if ((us > near ? us - near : near - us) < 1'000'000) {
+                    if ((us > queue_time ? us - queue_time : queue_time - us) < 1'000'000) {
                         head.row.displayed_us = us;
                     } else if (!timing_clock_warned) {
                         timing_clock_warned = true;
@@ -694,6 +993,19 @@ struct Presenter::Impl {
             sc->Destroy();
             sc.reset();
         }
+#ifdef C4U_D3D12_RHI
+        dxgi_images = {};
+        dxgi.reset();
+#endif
+#ifdef C4U_FIDELITYFX_EXPERIMENT
+        frame_generation.reset();
+#ifdef C4U_D3D12_RHI
+        dxgi_fg_direct_input.reset();
+        dxgi_fg_input.reset();
+        dxgi_fg_output.reset();
+        dxgi_fg.reset();
+#endif
+#endif
         offscreen.reset();
         compositor.reset();
         std::lock_guard lock(log_mutex);
@@ -715,8 +1027,17 @@ rhi::Result<std::unique_ptr<Presenter>> Presenter::Create(std::shared_ptr<rhi::B
     if (!layout_source) {
         return rhi::Error{"Presenter::Create: no layout source"};
     }
-    if (!target.IsOffscreen() && !backend->HasSurface()) {
+    if (target.surface && !backend->HasSurface()) {
         return rhi::Error{"Presenter::Create: the backend was made without a surface"};
+    }
+    if (target.native_window) {
+#ifdef C4U_D3D12_RHI
+        if (!rhi::d3d12::NativeHandles(*backend).device) {
+            return rhi::Error{"Presenter::Create: the DXGI window requires D3D12"};
+        }
+#else
+        return rhi::Error{"Presenter::Create: DXGI is not enabled"};
+#endif
     }
     auto impl = std::make_unique<Impl>(std::move(backend), target, std::move(layout_source), std::move(options),
                                        std::move(hooks));
@@ -737,6 +1058,14 @@ rhi::Result<std::unique_ptr<Presenter>> Presenter::Create(std::shared_ptr<rhi::B
 
 Presenter::~Presenter() {
     Stop();
+}
+
+bool Presenter::WantsGpuTime() const {
+#ifdef C4U_FIDELITYFX_EXPERIMENT
+    return impl_->options.frame_generation && impl_->backend->Caps().integrated_gpu;
+#else
+    return false;
+#endif
 }
 
 void Presenter::Publish(const present::DisplayFrame& frame) {

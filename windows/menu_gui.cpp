@@ -13,6 +13,10 @@
 #define IMGUI_IMPL_VULKAN_NO_PROTOTYPES
 #include "imgui.h"
 #include "imgui_impl_vulkan.h"
+#ifdef C4U_D3D12_RHI
+#include "gpu/backend/d3d12_access.h"
+#include "imgui_impl_dx12.h"
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -225,16 +229,43 @@ public:
     Renderer(std::shared_ptr<rhi::Backend> backend, std::function<void()> redraw) : backend_(std::move(backend)), redraw_(std::move(redraw)) {}
 
     ~Renderer() override {
-        if (!initialised_) return;
-        const rhi::VulkanHandles h = rhi::Handles(*backend_);
-        vkDeviceWaitIdle(h.device);
-        ImGui::SetCurrentContext(context_);
-        ImGui_ImplVulkan_Shutdown();
-        ImGui::DestroyContext(context_);
-        if (pass_ != VK_NULL_HANDLE) vkDestroyRenderPass(h.device, pass_, nullptr);
+        if (context_) {
+            ImGui::SetCurrentContext(context_);
+            if (initialised_) {
+                backend_->WaitIdle();
+#ifdef C4U_D3D12_RHI
+                if (dx12_heap_) ImGui_ImplDX12_Shutdown();
+                else
+#endif
+                ImGui_ImplVulkan_Shutdown();
+            }
+            ImGui::DestroyContext(context_);
+        }
+        if (pass_ != VK_NULL_HANDLE) vkDestroyRenderPass(rhi::Handles(*backend_).device, pass_, nullptr);
     }
 
     bool Init(int format) {
+        context_ = ImGui::CreateContext();
+        ImGui::SetCurrentContext(context_);
+        ImGuiIO& io = ImGui::GetIO();
+        io.IniFilename = nullptr;
+        io.LogFilename = nullptr;
+        ImFontConfig cfg;
+        cfg.FontDataOwnedByAtlas = false;  // the font is in the program
+        font_ = io.Fonts->AddFontFromMemoryTTF(const_cast<unsigned char*>(kCinzelTtf), static_cast<int>(kCinzelTtfSize), 0.0f, &cfg);
+        text_ = io.Fonts->AddFontDefault();
+        if (!font_ || !text_) return false;
+#ifdef C4U_D3D12_RHI
+        const auto dx = rhi::d3d12::NativeHandles(*backend_);
+        if (dx.device) initialised_ = InitDx12(dx);
+        else
+#endif
+        initialised_ = InitVulkan(format);
+        last_ = std::chrono::steady_clock::now();
+        return initialised_;
+    }
+
+    bool InitVulkan(int format) {
         const rhi::VulkanHandles h = rhi::Handles(*backend_);
         // a render pass with the target's one colour attachment: the pipelines of ImGui are made for it, and the pass the
         // compositor draws in (one colour attachment of this format, one sample, one subpass) is compatible with it
@@ -266,17 +297,6 @@ public:
         };
         if (!ImGui_ImplVulkan_LoadFunctions(VK_API_VERSION_1_1, loader, instance_)) return false;
 
-        context_ = ImGui::CreateContext();
-        ImGui::SetCurrentContext(context_);
-        ImGuiIO& io = ImGui::GetIO();
-        io.IniFilename = nullptr;
-        io.LogFilename = nullptr;
-        ImFontConfig cfg;
-        cfg.FontDataOwnedByAtlas = false;  // the font is in the program
-        font_ = io.Fonts->AddFontFromMemoryTTF(const_cast<unsigned char*>(kCinzelTtf), static_cast<int>(kCinzelTtfSize), 0.0f, &cfg);
-        text_ = io.Fonts->AddFontDefault();
-        if (font_ == nullptr || text_ == nullptr) return false;
-
         ImGui_ImplVulkan_InitInfo init = {};
         init.ApiVersion = VK_API_VERSION_1_1;
         init.Instance = h.instance;
@@ -290,10 +310,7 @@ public:
         init.PipelineInfoMain.RenderPass = pass_;
         init.PipelineInfoMain.Subpass = 0;
         init.PipelineInfoMain.MSAASamples = VK_SAMPLE_COUNT_1_BIT;
-        if (!ImGui_ImplVulkan_Init(&init)) return false;
-        initialised_ = true;
-        last_ = std::chrono::steady_clock::now();
-        return true;
+        return ImGui_ImplVulkan_Init(&init);
     }
 
     bool Draw(void* recorder, const View& view, std::uint32_t width, std::uint32_t height) override {
@@ -316,6 +333,10 @@ public:
         ImGuiIO& io = ImGui::GetIO();
         io.DisplaySize = ImVec2(static_cast<float>(width), static_cast<float>(height));
         io.DeltaTime = dt;
+#ifdef C4U_D3D12_RHI
+        if (dx12_heap_) ImGui_ImplDX12_NewFrame();
+        else
+#endif
         ImGui_ImplVulkan_NewFrame();
         ImGui::NewFrame();
         build(dt);
@@ -333,17 +354,72 @@ public:
             if (uploads) {
                 rhi::QueueLock lock(*backend_);
                 for (ImTextureData* tex : *textures) {
-                    if (tex->Status != ImTextureStatus_OK) ImGui_ImplVulkan_UpdateTexture(tex);
+                    if (tex->Status == ImTextureStatus_OK) continue;
+#ifdef C4U_D3D12_RHI
+                    if (dx12_heap_) ImGui_ImplDX12_UpdateTexture(tex);
+                    else
+#endif
+                    ImGui_ImplVulkan_UpdateTexture(tex);
                 }
             }
         }
         data->Textures = nullptr;
-        ImGui_ImplVulkan_RenderDrawData(data, rhi::CommandBuffer(*static_cast<rhi::Recorder*>(recorder)));
+        auto& commands = *static_cast<rhi::Recorder*>(recorder);
+#ifdef C4U_D3D12_RHI
+        if (dx12_heap_) {
+            auto* list = rhi::d3d12::CommandList(commands);
+            ID3D12DescriptorHeap* heaps[]{dx12_heap_.get()};
+            list->SetDescriptorHeaps(1, heaps);
+            ImGui_ImplDX12_RenderDrawData(data, list);
+        } else
+#endif
+        ImGui_ImplVulkan_RenderDrawData(data, rhi::CommandBuffer(commands));
         data->Textures = textures;
         return true;
     }
 
 private:
+#ifdef C4U_D3D12_RHI
+    bool InitDx12(rhi::d3d12::Handles handles) {
+        D3D12_DESCRIPTOR_HEAP_DESC desc{};
+        desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        desc.NumDescriptors = static_cast<UINT>(dx12_descriptors_.size());
+        desc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+        ID3D12DescriptorHeap* heap = nullptr;
+        if (FAILED(handles.device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(&heap)))) return false;
+        dx12_heap_.reset(heap);
+        dx12_descriptor_size_ = handles.device->GetDescriptorHandleIncrementSize(desc.Type);
+        ImGui_ImplDX12_InitInfo init;
+        init.Device = handles.device;
+        init.CommandQueue = handles.queue;
+        init.RTVFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
+        init.NumFramesInFlight = 8; // three DXGI buffers with up to two overlay draws on each
+        init.SrvDescriptorHeap = heap;
+        init.UserData = this;
+        init.SrvDescriptorAllocFn = [](ImGui_ImplDX12_InitInfo* info, D3D12_CPU_DESCRIPTOR_HANDLE* cpu,
+                                     D3D12_GPU_DESCRIPTOR_HANDLE* gpu) {
+            auto& self = *static_cast<Renderer*>(info->UserData);
+            const auto found = std::ranges::find(self.dx12_descriptors_, false);
+            IM_ASSERT(found != self.dx12_descriptors_.end());
+            const auto offset = (found - self.dx12_descriptors_.begin()) * self.dx12_descriptor_size_;
+            *found = true;
+            cpu->ptr = self.dx12_heap_->GetCPUDescriptorHandleForHeapStart().ptr + offset;
+            gpu->ptr = self.dx12_heap_->GetGPUDescriptorHandleForHeapStart().ptr + offset;
+        };
+        init.SrvDescriptorFreeFn = [](ImGui_ImplDX12_InitInfo* info, D3D12_CPU_DESCRIPTOR_HANDLE cpu,
+                                    D3D12_GPU_DESCRIPTOR_HANDLE) {
+            auto& self = *static_cast<Renderer*>(info->UserData);
+            const auto offset = cpu.ptr - self.dx12_heap_->GetCPUDescriptorHandleForHeapStart().ptr;
+            self.dx12_descriptors_[offset / self.dx12_descriptor_size_] = false;
+        };
+        return ImGui_ImplDX12_Init(&init);
+    }
+
+    struct HeapRelease { void operator()(ID3D12DescriptorHeap* heap) const { heap->Release(); } };
+    std::unique_ptr<ID3D12DescriptorHeap, HeapRelease> dx12_heap_;
+    std::array<bool, 64> dx12_descriptors_{};
+    UINT dx12_descriptor_size_ = 0;
+#endif
     std::shared_ptr<rhi::Backend> backend_;
     std::function<void()> redraw_;
     VkInstance instance_ = VK_NULL_HANDLE;
@@ -491,15 +567,17 @@ private:
         p.font = font_;
         p.text = text_;
         const float bu = u * 0.6f * std::clamp(view.bar_scale, 0.4f, 2.0f);  // the monster's life plate is drawn at 60% of its first size (and the ini's size on top)
-        const float pw = 340.0f * bu, row_h = 64.0f * bu;
+        const bool detailed = std::any_of(view.bars.begin(), view.bars.end(),
+                                           [](const HudBar& bar) { return !bar.parts.empty(); });
+        const float pw = (detailed ? 400.0f : 340.0f) * bu, row_h = 64.0f * bu;
         const float px0 = view.bar_pos == 1 ? 16.0f * u : view.bar_pos == 2 ? (sw - pw) / 2 : sw - 16.0f * u - pw;
         float y = 16.0f * u;
         for (const HudBar& bar : view.bars) {
             const float frac = std::clamp(static_cast<float>(bar.hp) / static_cast<float>(std::max(1, bar.max)), 0.0f, 1.0f);
             const float trail = trails_[bar.id];
-            // a line more for the size and crown, and one for the breaks
-            const bool parts = !bar.breaks_text.empty() || !bar.zone_text.empty();
-            const float height = row_h + (bar.size_text.empty() ? 0.0f : 20.0f * bu) + (parts ? 20.0f * bu : 0.0f);
+            const float head_height = row_h + (bar.size_text.empty() ? 0.0f : 20.0f * bu);
+            const int part_rows = static_cast<int>((bar.parts.size() + 1) / 2);
+            const float height = head_height + (part_rows ? (24.0f + 18.0f * part_rows) * bu : 0.0f);
             const Rect plate = {px0, y, px0 + pw, y + height};
             p.GradV(plate, C(kPanelTop, 0.88f), C(kPanelBottom, 0.9f));
             p.Frame(plate, 6.0f * bu, C(kGold, 0.9f), 1.6f * bu);
@@ -545,10 +623,21 @@ private:
                     p.dl->AddRectFilled(at(0.0f, 0.66f), at(1.0f, 1.0f), C(metal));
                 }
             }
-            if (parts) {
-                const float py = plate.y0 + (bar.size_text.empty() ? 68.0f : 88.0f) * bu;
-                p.Write(font_, 14.0f * bu, plate.x0 + 16 * bu, py, Align::Left, C(kCream, 0.85f), bar.breaks_text.c_str());
-                p.Write(font_, 14.0f * bu, plate.x1 - 16 * bu, py, Align::Right, C(kGold), bar.zone_text.c_str());
+            if (part_rows) {
+                const float py = plate.y0 + head_height + 5.0f * bu;
+                p.Write(font_, 13.0f * bu, plate.x0 + 16 * bu, py, Align::Left, C(kCream), bar.breaks_text.c_str());
+                p.Write(font_, 11.0f * bu, plate.x1 - 16 * bu, py, Align::Right, C(kGoldDim),
+                        view.spanish ? "Desequilibrio / Rotura" : "Stagger / Break");
+                for (std::size_t i = 0; i < bar.parts.size(); ++i) {
+                    const auto& zone = bar.parts[i];
+                    const float x = plate.x0 + (16 + 188 * (i % 2)) * bu;
+                    const float zy = py + (18 + 18 * (i / 2)) * bu;
+                    const auto percent = [](int value) { return value < 0 ? std::string("-") : std::to_string(value) + "%"; };
+                    const std::string progress = percent(zone.stagger) + " / " + percent(zone.break_progress);
+                    const auto colour = C(zone.last_hit ? kGold : kCream, zone.last_hit ? 1.0f : 0.85f);
+                    p.Write(text_, 14.0f * bu, x, zy, Align::Left, colour, zone.name.c_str());
+                    p.Write(text_, 14.0f * bu, x + 180 * bu, zy, Align::Right, colour, progress.c_str());
+                }
             }
             y += height + 8.0f * bu;
         }

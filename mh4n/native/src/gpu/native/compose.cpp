@@ -75,6 +75,8 @@ rhi::GraphicsPipelineDesc BaseDescOf(const PipelineKey& key, const rhi::Backend&
         }
     }
     desc.state = key.state;
+    desc.stencil_read_mask = static_cast<u8>(key.stencil_masks);
+    desc.stencil_write_mask = static_cast<u8>(key.stencil_masks >> 8);
     desc.sets = PipelineLayoutSets();
     desc.name = key.pass == PassKind::ShadowWrite ? "pica shadow write" : "pica draw";
     return desc;
@@ -83,7 +85,7 @@ rhi::GraphicsPipelineDesc BaseDescOf(const PipelineKey& key, const rhi::Backend&
 struct DrawComposer::Impl {
     std::shared_ptr<rhi::Backend> backend;
     rhi::BindingArena arena;
-    std::shared_ptr<rhi::Image> dummy_2d, dummy_cube, dummy_shadow;
+    std::shared_ptr<rhi::Image> dummy_2d, dummy_cube, dummy_shadow, dummy_shadow_storage;
     // the dummies' clear: in this recording (not submitted yet), and done by a submitted one (Submitted)
     bool dummies_in_recording = false, dummies_cleared = false;
     std::shared_ptr<rhi::Sampler> sampler;
@@ -247,6 +249,13 @@ rhi::Result<std::unique_ptr<DrawComposer>> DrawComposer::Create(std::shared_ptr<
         if (!image.ok()) return Err(image.error());
         impl.dummy_shadow = *image;
     }
+    impl.dummy_shadow_storage = impl.dummy_shadow;
+    if (impl.backend->Caps().shadow_rgba8_uint) {
+        desc.name = "fragment dummy shadow storage";
+        auto storage = impl.backend->CreateImage(desc);
+        if (!storage.ok()) return Err(storage.error());
+        impl.dummy_shadow_storage = *storage;
+    }
     rhi::SamplerDesc sampler;
     sampler.min_filter = sampler.mag_filter = sampler.mip_filter = rhi::Filter::Nearest;
     auto made = impl.backend->CreateSampler(sampler);
@@ -278,6 +287,7 @@ void DrawComposer::BeginRecording(rhi::Recorder& rec) {
         rec.ClearImage(*im.dummy_cube, white, 0, layer);
     }
     rec.ClearImage(*im.dummy_shadow, white);
+    if (im.dummy_shadow_storage != im.dummy_shadow) rec.ClearImage(*im.dummy_shadow_storage, white);
 }
 
 void DrawComposer::Submitted(bool ok) {
@@ -350,6 +360,7 @@ PipelineKey DrawComposer::KeyOf(const DrawDesc& d) const {
         key.fragment.key = *d.fragment;
     }
     key.state = d.state;
+    key.stencil_masks = d.stencil_masks;
     key.topology = d.topology;
     if (key.pass == PassKind::Normal) {
         key.color_format = d.color_format;
@@ -568,7 +579,7 @@ rhi::Result<DrawResult> DrawComposer::Draw(rhi::Recorder& rec, const DrawDesc& d
 
     // Set 2: the shadow write's storage image.
     Set2Sig sig2;
-    sig2.image = shadow_pass ? d.shadow_target : im.dummy_shadow.get();
+    sig2.image = shadow_pass ? d.shadow_target : im.dummy_shadow_storage.get();
     if (im.sig2 && *im.sig2 == sig2 && im.set2 != nullptr) {
         out.set2_reused = true;
         ++counters_.sets_reused;

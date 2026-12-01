@@ -17,6 +17,9 @@ param(
     [string]$DistDir = "",
     [string]$Sdl3Dir = "",
     [string]$Sdl3Version = "3.4.20",
+    [string]$FidelityFxSdkDir = "",  # AMD FidelityFX SDK 1.1.4, with the signed runtime DLLs
+    [string]$PlumeD3D12Dir = "",     # pinned Plume D3D12 and D3D12 Memory Allocator sources
+    [string]$D3D12ShaderSdkDir = "", # Vulkan SDK providing DXC and the SPIRV-Cross C API
     [switch]$Launcher,  # also build Caravan4URecomp-Launcher.exe (PyInstaller) into the dist folder
     [switch]$NoFsr,     # a diagnostic build: FSR compiled out (the upscaler setting is ignored)
     [switch]$Release    # a build to give to other people: no path of this PC in the program (see below)
@@ -60,6 +63,41 @@ if (-not (Test-Path (Join-Path $sdlPrefix "lib\cmake\SDL3\SDL3Config.cmake"))) {
 }
 if (-not (Test-Path (Join-Path $sdlPrefix "bin\SDL3.dll"))) { throw "SDL3 not found under $sdlPrefix" }
 
+$shaderInclude = ""
+$shaderDlls = @()
+if ($PlumeD3D12Dir -or $D3D12ShaderSdkDir) {
+    if (-not $PlumeD3D12Dir -or -not $D3D12ShaderSdkDir) {
+        throw "DirectX 12 needs both -PlumeD3D12Dir and -D3D12ShaderSdkDir."
+    }
+    $PlumeD3D12Dir = (Resolve-Path -LiteralPath $PlumeD3D12Dir).Path
+    $shaderSdk = (Resolve-Path -LiteralPath $D3D12ShaderSdkDir).Path
+    $shaderInclude = Join-Path $shaderSdk "Include"
+    $shaderDlls = @("dxcompiler.dll", "spirv-cross-c-shared.dll") | ForEach-Object { Join-Path $shaderSdk "Bin\$_" }
+    foreach ($required in @((Join-Path $PlumeD3D12Dir "plume_d3d12.cpp"),
+                            (Join-Path $PlumeD3D12Dir "D3D12MemAlloc.cpp"),
+                            (Join-Path $PlumeD3D12Dir "D3D12MA-LICENSE.txt"),
+                            (Join-Path $shaderInclude "dxc\dxcapi.h"),
+                            (Join-Path $shaderInclude "spirv_cross\spirv_cross_c.h"),
+                            (Join-Path $shaderSdk "Licenses\LICENSE.txt")) + $shaderDlls) {
+        if (-not (Test-Path -LiteralPath $required -PathType Leaf)) { throw "DirectX 12 file missing: $required" }
+    }
+}
+
+$ffxInclude = ""
+if ($FidelityFxSdkDir) {
+    $ffxSdk = (Resolve-Path -LiteralPath $FidelityFxSdkDir).Path
+    $ffxInclude = Join-Path $ffxSdk "ffx-api\include"
+    $ffxDll = Join-Path $ffxSdk "PrebuiltSignedDLL\amd_fidelityfx_vk.dll"
+    if ($shaderInclude) {
+        $ffxD3D12 = Join-Path $ffxSdk "PrebuiltSignedDLL\amd_fidelityfx_dx12.dll"
+        if (-not (Test-Path -LiteralPath $ffxD3D12 -PathType Leaf)) { throw "FidelityFX D3D12 runtime missing: $ffxD3D12" }
+    }
+    $ffxLicense = Join-Path $ffxSdk "LICENSE.txt"
+    foreach ($required in (Join-Path $ffxInclude "ffx_api\ffx_framegeneration.h"), $ffxDll, $ffxLicense) {
+        if (-not (Test-Path -LiteralPath $required -PathType Leaf)) { throw "FidelityFX SDK 1.1.4 file missing: $required" }
+    }
+}
+
 # configure and build
 # -include cstdlib: the vendored {fmt} 11.2.0 lacks the include with a recent libc++ (llvm-mingw 2025 and later)
 # A release is for other people: the compiler writes the path of each source file into the program (the log's file:line, asserts) and
@@ -79,7 +117,9 @@ if ($Release) {
     Write-Host "release build: source paths are rewritten"
 }
 & $cmake -S $source -B $BuildDir -G Ninja -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ `
-    "-DCMAKE_CXX_FLAGS=-include cstdlib$mapFlags" "-DCMAKE_C_FLAGS=$($mapFlags.Trim())" "-DCMAKE_PREFIX_PATH=$sdlPrefix"
+    "-DCMAKE_CXX_FLAGS=-include cstdlib$mapFlags" "-DCMAKE_C_FLAGS=$($mapFlags.Trim())" "-DCMAKE_PREFIX_PATH=$sdlPrefix" `
+    "-DC4U_FIDELITYFX_INCLUDE_DIR=$ffxInclude" "-DC4U_PLUME_D3D12_DIR=$PlumeD3D12Dir" `
+    "-DC4U_D3D12_SHADER_INCLUDE_DIR=$shaderInclude"
 if ($LASTEXITCODE -ne 0) { throw "configure failed" }
 & $cmake --build $BuildDir --target mh4u-win mh4n_hdpack_tool
 if ($LASTEXITCODE -ne 0) { throw "build failed" }
@@ -97,6 +137,16 @@ foreach ($dll in "libc++.dll", "libunwind.dll", "libwinpthread-1.dll") {
 # the licenses, the notices and the credits the project's additional terms keep (ADDITIONAL-TERMS a): beside the program
 $lic = Join-Path $DistDir "LICENSES"
 New-Item -ItemType Directory -Force $lic | Out-Null
+if ($ffxInclude) {
+    Copy-Item -LiteralPath $ffxDll -Destination $DistDir -Force
+    if ($ffxD3D12) { Copy-Item -LiteralPath $ffxD3D12 -Destination $DistDir -Force }
+    Copy-Item -LiteralPath $ffxLicense -Destination (Join-Path $lic "AMD-FidelityFX-SDK-1.1.4.txt") -Force
+}
+if ($shaderInclude) {
+    Copy-Item -LiteralPath $shaderDlls -Destination $DistDir -Force
+    Copy-Item -LiteralPath (Join-Path $PlumeD3D12Dir "D3D12MA-LICENSE.txt") -Destination $lic -Force
+    Copy-Item -LiteralPath (Join-Path $shaderSdk "Licenses\LICENSE.txt") -Destination (Join-Path $lic "VulkanSDK-shader-tools.txt") -Force
+}
 $sdlRoot = Join-Path $Sdl3Dir "SDL3-$Sdl3Version"
 $copies = @(
     @((Join-Path $repo "LICENSE"), "LICENSE-GPL-3.0.txt"),

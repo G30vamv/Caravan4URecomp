@@ -6,6 +6,9 @@
 #include <fmt/format.h>
 
 #include "gpu/backend/core/impl.h"
+#ifdef C4U_D3D12_RHI
+#include "gpu/backend/core/d3d12_backend.h"
+#endif
 #include "gpu/backend/driver_hooks.h"
 #include "mh4n/assert.h"
 #include "mh4n/log.h"
@@ -73,7 +76,7 @@ void ReportOwnerRuleBreach(OwnerRule rule, std::string message) {
 // and had to be closed by hand (4u-native #47, an Adreno 610 on Vulkan 1.1.128). Now it is said once in the log, with
 // where and what came last, the host is told (driver_hooks.h device_lost: the Android app ends the game with its error
 // screen, as MHGU for Android does), and every wait returns at once.
-void Backend::Impl::DeviceLost(const char* where, VkResult result) {
+void Backend::Impl::DeviceLost(const char* where, int result) {
     if (device_lost.exchange(true)) return;
     const std::string text = fmt::format("{} ({}) after submission {} of {}", where, static_cast<int>(result),
                                          fence_completed.load(), last_submitted.load());
@@ -84,6 +87,16 @@ void Backend::Impl::DeviceLost(const char* where, VkResult result) {
 // ---- Completed value and waiting -----------------------------------------------------------------
 
 TimelineValue Backend::Impl::Completed() {
+#ifdef C4U_D3D12_RHI
+    if (d3d12) {
+        const auto value = d3d12->Fence().GetCompletedValue();
+        if (value == UINT64_MAX) {
+            DeviceLost("the D3D12 fence's value", DXGI_ERROR_DEVICE_REMOVED);
+            return fence_completed.load();
+        }
+        return value;
+    }
+#endif
     if (timeline != VK_NULL_HANDLE) {
         u64 value = 0;
         if (const VkResult r = vkGetSemaphoreCounterValue(device->vk, timeline, &value); r != VK_SUCCESS) {
@@ -116,6 +129,13 @@ void Backend::Impl::WaitFor(TimelineValue value) {
         MH4N_LOG(Error, "RHI", "rhi: waiting for value {}, but only {} has been issued", value, last_submitted.load());
         return;
     }
+#ifdef C4U_D3D12_RHI
+    if (d3d12) {
+        if (device_lost.load()) return;
+        if (const HRESULT result = d3d12->Wait(value); FAILED(result)) DeviceLost("a D3D12 wait", result);
+        return;
+    }
+#endif
     if (timeline != VK_NULL_HANDLE) {
         VkSemaphoreWaitInfo info = {};
         info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
@@ -177,10 +197,16 @@ std::unique_ptr<::plume::RenderCommandList> TakeCommandList(Backend::Impl& backe
     }
     if (list == nullptr) {
         list = backend.queue_owner->createCommandList();
+#ifdef C4U_D3D12_RHI
+        if (backend.d3d12) {
+            MH4N_ASSERT(list && static_cast<plume::D3D12CommandList*>(list.get())->d3d != nullptr,
+                        "the D3D12 command list could not be made");
+        } else
+#endif
         MH4N_ASSERT(list != nullptr && static_cast<::plume::VulkanCommandList*>(list.get())->vk != VK_NULL_HANDLE,
                     "the command list could not be made");
     }
-    static_cast<::plume::VulkanCommandList*>(list.get())->begin();
+    list->begin();
     return list;
 }
 
@@ -252,12 +278,17 @@ TimelineValue SubmitRecorder(Backend::Impl& backend, Recorder&& recorder, std::s
 #endif
 
     MH4N_ASSERT(!r.in_prelude, "a recorder was submitted between BeginPrelude and EndPrelude");
-    r.vulkan_list()->end();
+    r.list->end();
     // The prelude first, ended by its barrier: what its compute work wrote is visible to every graphics stage after it
     // (the index and vertex reads, the shaders' reads).
     const ::plume::RenderCommandList* lists[2] = {r.list.get(), nullptr};
     u32 list_count = 1;
     if (r.has_prelude) {
+#ifdef C4U_D3D12_RHI
+        if (backend.d3d12) d3d12::UavBarrier(*r.other);
+        else
+#endif
+        {
         auto* prelude = static_cast<::plume::VulkanCommandList*>(r.other.get());
         VkMemoryBarrier barrier = {};
         barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
@@ -266,7 +297,8 @@ TimelineValue SubmitRecorder(Backend::Impl& backend, Recorder&& recorder, std::s
                                 VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT;
         vkCmdPipelineBarrier(prelude->vk, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, 0, 1, &barrier,
                              0, nullptr, 0, nullptr);
-        prelude->end();
+        }
+        r.other->end();
         lists[0] = r.other.get();
         lists[1] = r.list.get();
         list_count = 2;
@@ -280,6 +312,14 @@ TimelineValue SubmitRecorder(Backend::Impl& backend, Recorder&& recorder, std::s
         std::vector<::plume::RenderCommandSemaphore*> wait_semaphores;
         std::vector<::plume::RenderBarrierStages> wait_stages;
         std::vector<uint64_t> wait_values;
+#ifdef C4U_D3D12_RHI
+        if (backend.d3d12) {
+            if (!backend.device_lost.load()) {
+                const HRESULT hr = backend.d3d12->Submit(list, list_count, value);
+                if (FAILED(hr)) backend.DeviceLost("a D3D12 submission", hr);
+            }
+        } else
+#endif
         if (backend.timeline != VK_NULL_HANDLE) {
             for (const Wait& wait : waits) {
                 wait_semaphores.push_back(backend.timeline_owner.get());
@@ -325,6 +365,12 @@ TimelineValue SubmitRecorder(Backend::Impl& backend, Recorder&& recorder, std::s
             r.has_prelude = false;
         }
     }
+#ifdef C4U_D3D12_RHI
+    for (const auto& table : r.d3d12_sampler_tables) {
+        table->UsedBy(value);
+    }
+    r.d3d12_sampler_tables.clear();
+#endif
     std::vector<std::function<void(TimelineValue)>> hooks = std::move(r.on_submit);
     r.on_submit.clear();
     for (auto& hook : hooks) {
@@ -381,6 +427,16 @@ Result<void> Backend::ReadBuffer(const Buffer& buffer, u64 offset, std::span<u8>
     }
 
     Recorder recorder = core::MakeRecorder(impl_, true);
+#ifdef C4U_D3D12_RHI
+    if (impl_->d3d12) {
+        recorder.CopyBuffer(**staging, 0, buffer, offset, out.size());
+        const auto value = core::SubmitRecorder(*impl_, std::move(recorder), {});
+        impl_->WaitFor(value);
+        if (impl_->device_lost.load()) return Error{"the D3D12 device was lost during a readback"};
+        std::memcpy(out.data(), (*staging)->Mapped().data(), out.size());
+        return {};
+    }
+#endif
     VkCommandBuffer commands = recorder.impl().vulkan_list()->vk;
     // What earlier submissions wrote is visible to the copy ...
     VkMemoryBarrier before = {};

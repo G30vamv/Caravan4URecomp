@@ -109,6 +109,15 @@ void ImageBarrier(Recorder::Impl& recorder, std::span<Image::Impl* const> images
 }  // namespace
 
 void Transition(Recorder::Impl& recorder, Image::Impl& image, RenderTextureLayout layout) {
+#ifdef C4U_D3D12_RHI
+    if (recorder.backend->d3d12) {
+        const ::plume::RenderTextureBarrier barrier(image.texture.get(), layout);
+        recorder.list->barriers(::plume::RenderBarrierStage::ALL, nullptr, 0, &barrier, 1);
+        image.dirty = false;
+        Tally().transitions.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+#endif
     if (NarrowImageBarriers()) {
         Tally().transitions.fetch_add(1, std::memory_order_relaxed);
         Image::Impl* one = &image;
@@ -129,6 +138,22 @@ void Transition(Recorder::Impl& recorder, Image::Impl& image, RenderTextureLayou
 }
 
 void TransitionAll(Recorder::Impl& recorder, std::span<Image::Impl* const> images, RenderTextureLayout layout) {
+#ifdef C4U_D3D12_RHI
+    if (recorder.backend->d3d12) {
+        std::vector<::plume::RenderTextureBarrier> barriers;
+        barriers.reserve(images.size());
+        for (Image::Impl* image : images) {
+            barriers.emplace_back(image->texture.get(), layout);
+            image->dirty = false;
+        }
+        if (!barriers.empty()) {
+            recorder.list->barriers(::plume::RenderBarrierStage::ALL, nullptr, 0, barriers.data(),
+                                     static_cast<u32>(barriers.size()));
+            Tally().transitions.fetch_add(barriers.size(), std::memory_order_relaxed);
+        }
+        return;
+    }
+#endif
     if (NarrowImageBarriers()) {
         Tally().transitions.fetch_add(images.size(), std::memory_order_relaxed);
         ImageBarrier(recorder, images, layout);
@@ -153,7 +178,12 @@ void TransitionAll(Recorder::Impl& recorder, std::span<Image::Impl* const> image
 }
 
 void Normalize(Recorder::Impl& recorder, Image::Impl& image) {
-    if (image.vulkan()->textureLayout != RenderTextureLayout::GENERAL || image.dirty) {
+    const auto layout =
+#ifdef C4U_D3D12_RHI
+        recorder.backend->d3d12 ? static_cast<::plume::D3D12Texture*>(image.texture.get())->layout :
+#endif
+        image.vulkan()->textureLayout;
+    if (layout != RenderTextureLayout::GENERAL || image.dirty) {
         Transition(recorder, image, RenderTextureLayout::GENERAL);
     }
 }
@@ -170,6 +200,15 @@ void Acquire(Recorder::Impl& recorder, Image::Impl& image) {
                 // A recorder that was never submitted left no barrier on the GPU: the state the images were in
                 // when the recorder first touched them is the true one again.
                 for (const TouchedImage& t : raw->touched) {
+#ifdef C4U_D3D12_RHI
+                    if (self->backend->d3d12) {
+                        auto* texture = static_cast<::plume::D3D12Texture*>(t.image->texture.get());
+                        texture->layout = t.layout;
+                        texture->resourceStates = t.d3d12_state;
+                        t.image->dirty = t.dirty;
+                        continue;
+                    }
+#endif
                     ::plume::VulkanTexture* texture = t.image->vulkan();
                     texture->textureLayout = t.layout;
                     texture->barrierStages = t.stages;
@@ -192,8 +231,16 @@ void Acquire(Recorder::Impl& recorder, Image::Impl& image) {
     const bool known = std::any_of(data.touched.begin(), data.touched.end(),
                                    [&](const TouchedImage& t) { return t.image == &image; });
     if (!known) {
+#ifdef C4U_D3D12_RHI
+        if (recorder.backend->d3d12) {
+            const auto* texture = static_cast<::plume::D3D12Texture*>(image.texture.get());
+            data.touched.push_back(TouchedImage{&image, texture->layout, 0, image.dirty, texture->resourceStates});
+        } else
+#endif
+        {
         ::plume::VulkanTexture* texture = image.vulkan();
         data.touched.push_back(TouchedImage{&image, texture->textureLayout, texture->barrierStages, image.dirty});
+        }
     }
 
     // The owner rule, clause 1 and the receiving half of clause 2.
@@ -227,12 +274,20 @@ void Settle(Recorder::Impl& recorder) {
     if (!data.pass_open || recorder.in_prelude) return;
     data.pass_open = false;
     if (recorder.in_pass) {
-        recorder.vulkan_list()->setFramebuffer(nullptr);  // ends the render pass
+        recorder.list->setFramebuffer(nullptr);  // ends the render pass
         recorder.in_pass = false;
         core::AttachmentlessPassEnded(recorder);  // a pass with no attachments that the caller did not end (N2-12)
     }
     const TargetPass pass = data.pass;
     data.pass = TargetPass{};
+#ifdef C4U_D3D12_RHI
+    if (recorder.backend->d3d12) {
+        // Keep the native attachment state. The next sampling, copy or presentation needs one transition.
+        if (pass.color) pass.color->open_pass_in = nullptr;
+        if (pass.depth) pass.depth->open_pass_in = nullptr;
+        return;
+    }
+#endif
     // What the pass wrote becomes visible to everything after it; the depth attachment leaves the attachment layout.
     if (pass.color != nullptr) {
         Transition(recorder, *pass.color, RenderTextureLayout::GENERAL);

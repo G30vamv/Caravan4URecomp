@@ -40,6 +40,7 @@ struct FixupStageInputs {
     // RasterizerRegs::VSOutputAttributes::Semantic -> (attribute, component); 24 semantics.
     std::array<Slot, 24> semantic_map{};
     bool clip_distance = false;  // the device has shaderClipDistance (the vertex stage's `use_clip_planes`)
+    bool flip_clip_y = false;
 };
 
 // The GLSL (#version 450, Vulkan) of the geometry stage.

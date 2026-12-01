@@ -87,7 +87,11 @@ TimelineValue Backend::Submit(Recorder&& recorder, std::span<const Wait> waits) 
         kept.push_back(wait);
         highest = std::max(highest, wait.value);
     }
-    if (backend.timeline == VK_NULL_HANDLE && highest > 0) {
+    if (backend.timeline == VK_NULL_HANDLE && highest > 0
+#ifdef C4U_D3D12_RHI
+        && !backend.d3d12  // all D3D12 recorder submissions use the same ordered direct queue
+#endif
+    ) {
         // The CPU wait of the fence fallback: values complete in order, so the highest covers them all. It runs
         // before the submit lock is taken, so other threads keep submitting while this one waits.
         backend.WaitFor(highest);

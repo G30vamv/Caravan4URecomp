@@ -34,6 +34,9 @@
 #include "gpu/backend/rhi.h"
 #include "gpu/backend/sync/sync.h"
 #include "gpu/backend/vulkan_access.h"
+#ifdef C4U_D3D12_RHI
+#include "gpu/backend/d3d12_access.h"
+#endif
 #include "discord_presence.h"
 #include "mod_manager.h"
 #include "save_manager.h"
@@ -180,6 +183,15 @@ void AttachWindow(mh4n::Runtime& rt) {
     } else {
         std::fprintf(stderr, "mh4u-win: the GPU shows no screens: nothing will be drawn\n");
     }
+    if (auto live = mh4n::input_live::Find(rt)) {
+        live->SetFilter([](mh4n::InputState state) {
+            Port::Hooks::SetHostTriggers(state.zl, state.zr);
+            const unsigned mask = Port::Hooks::EndSkipTriggerMask();
+            state.zl = state.zl && !(mask & 1u);
+            state.zr = state.zr && !(mask & 2u);
+            return state;
+        });
+    }
     const std::lock_guard<std::recursive_mutex> guard(g_runtime_mutex);
     g_runtime.store(&rt);
 }
@@ -315,8 +327,7 @@ std::string ToUtf8(const std::u16string& in) {
 // The name of this program: a modified version of 4u-native, said in its name (ADDITIONAL-TERMS b).
 constexpr const char* kAppName = "Caravan4URecomp (modified 4u-native)";
 
-// What the presenter's UI layer draws over the composed frame, with raw clears (vkCmdClearAttachments, no pipeline, no
-// shader; the same way as present_test.cpp's RawLayer):
+// What the presenter's UI layer draws over the composed frame with rectangular clears:
 //  - the pointer the controller moves over the game's own on-screen keyboard (the touch screen): a white hand with a
 //    black outline, its fingertip where the touch lands, yellow while A is held;
 //  - the frame-rate counter ("60 FPS", a 5 x 7 pixel font made of squares), when fps_counter is on in the settings.
@@ -334,7 +345,7 @@ public:
     std::atomic<int> monster_hp_pos{0};         // monster_hp_pos: 0 right, 1 left, 2 middle
     std::atomic<bool> monster_hp_percent{false};  // monster_hp_percent: the percent of life left over the bar
     std::atomic<bool> monster_size{false};        // monster_size: its size and the crown it would give, under the bar
-    std::atomic<bool> monster_parts{false};       // monster_parts: its breaks, and the zone hit last, under the bar
+    std::atomic<bool> monster_parts{false};       // monster_parts: stagger and break progress under the life bar
     std::atomic<bool> show_damage{false};       // damage_meter: what the monster has taken
     std::atomic<bool> hud_spanish{false};
     // the monsters' names of the user's own game (monster_names.txt, made by tools/monster_names.py): row of the monster table -> name,
@@ -346,11 +357,11 @@ public:
     void Record(void* recorder, std::uint32_t width, std::uint32_t height) override {
         sc::Presenter* owner = presenter.load();
         if (owner == nullptr) return;
-        VkCommandBuffer commands = rhi::CommandBuffer(*static_cast<rhi::Recorder*>(recorder));
+        auto& commands = *static_cast<rhi::Recorder*>(recorder);
         if (show_fps.load() && fps.load() >= 0) DrawFps(commands, width, height);
         if (visible.load()) DrawHand(commands, owner->CurrentLayout(), width, height);
         if (menu != nullptr) DrawHunt(recorder, width, height);
-        if (menu != nullptr) menu->Draw(commands, recorder, width, height);
+        if (menu != nullptr) menu->Draw(commands, width, height);
     }
 
 private:
@@ -377,6 +388,9 @@ private:
             const bool es = hud_spanish.load();
             view.end_text = asked ? (es ? "Pedido: esperando a los demás" : "Asked: waiting for the others")
                                   : (es ? "Mantén " + buttons + " para terminar la espera" : "Hold " + buttons + " to end the wait");
+            if (Port::Hooks::EndSkipAccepted()) {
+                view.end_text = es ? "Voto aprobado. Volviendo…" : "Vote accepted. Returning…";
+            }
         }
         // (the world map is open: the North button or N presses Solo / multiplayer. The game's button says so itself
         // (hooks.cpp MapButtonStep); this plate only where its words could not be changed)
@@ -402,20 +416,27 @@ private:
         bar.crown_silver = crown == Port::MonsterHp::CROWN_SILVER_LARGE;
     }
 
-    // the words of a monster's breaks line (monster_parts); -1: the zone has no such count
-    void SetParts(ingame::HudBar& bar, Port::MonsterHp::BreakCount count, int flinch, int breaking) const {
+    void SetParts(ingame::HudBar& bar, std::uint32_t kind, const Port::MonsterHp::Parts& parts, int last_part) const {
+        const auto count = Port::MonsterHp::CountBreaks(parts);
         const bool es = hud_spanish.load();
         char text[64];
         if (count.total > 0) {
             std::snprintf(text, sizeof text, es ? "Roturas %d/%d" : "Breaks %d/%d", count.done, count.total);
             bar.breaks_text = text;
         }
-        if (flinch >= 0 && breaking >= 0) {
-            std::snprintf(text, sizeof text, es ? "Zona: aturde %d%%  rompe %d%%" : "Zone: flinch %d%%  break %d%%", flinch, breaking);
-            bar.zone_text = text;
-        } else if (flinch >= 0) {
-            std::snprintf(text, sizeof text, es ? "Zona: aturde %d%%" : "Zone: flinch %d%%", flinch);
-            bar.zone_text = text;
+        // The Rath and Kut-Ku families use the same eight stagger zones in this order.
+        static constexpr const char* parts_es[] = {
+            "Torso", "Ala izq.", "Ala der.", "Pata izq.", "Pata der.", "Cuello", "Cabeza", "Cola"};
+        static constexpr const char* parts_en[] = {
+            "Torso", "L wing", "R wing", "L leg", "R leg", "Neck", "Head", "Tail"};
+        for (int i = 0; i < Port::MonsterHp::PART_COUNT; ++i) {
+            const auto& part = parts[i];
+            const int stagger = Port::MonsterHp::PartPercent(part.flinch_left, part.flinch_full);
+            const int breaking = Port::MonsterHp::BreakPercent(part);
+            if (stagger < 0 && breaking < 0) continue;
+            const std::string name = kind >= 1 && kind <= 8 ? (es ? parts_es[i] : parts_en[i])
+                : (es ? "Zona " : "Zone ") + std::to_string(i + 1);
+            bar.parts.push_back({name, stagger, breaking, i == last_part});
         }
     }
 
@@ -427,6 +448,8 @@ private:
             const double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
             const double cycle = std::fmod(t, 12.0);
             ingame::HudView demo;
+            demo.spanish = hud_spanish.load();
+            demo.bar_percent = monster_hp_percent.load();
             ingame::HudBar bar;
             bar.id = 1;
             bar.name = hud_spanish.load() ? "Monstruo 1" : "Monster 1";
@@ -435,7 +458,13 @@ private:
             bar.hp = std::max(0, bar.max - step * 3300);
             bar.since_hit = static_cast<float>(cycle - step * 1.5);
             if (monster_size.load()) SetSize(bar, 1902.4f, 1 + static_cast<int>(t / 12.0) % 3);
-            if (monster_parts.load()) SetParts(bar, {1, 4}, 12 * step % 100, 70);
+            if (monster_parts.load()) {
+                Port::MonsterHp::Parts parts;
+                for (auto& part : parts) part = {65, 100, 0, 0, 0, 0};
+                parts[6].flinch_breaks = 1u << 2;
+                parts[7] = {100, 100, 30, 100, 0, 1};
+                SetParts(bar, 2, parts, step);
+            }
             demo.bars.push_back(bar);
             return demo;
         }
@@ -472,13 +501,7 @@ private:
             bar.dead = e.dead;
             if (monster_size.load() && e.size_cm > 0.0f) SetSize(bar, e.size_cm, e.crown);
             if (monster_parts.load() && e.has_parts) {
-                int flinch = -1, breaking = -1;
-                if (e.last_part >= 0) {
-                    const Port::MonsterHp::Part& part = e.parts[e.last_part];
-                    flinch = Port::MonsterHp::PartPercent(part.flinch_left, part.flinch_full);
-                    if (part.broken < part.breaks) breaking = Port::MonsterHp::PartPercent(part.break_left, part.break_full);
-                }
-                SetParts(bar, Port::MonsterHp::CountBreaks(e.parts), flinch, breaking);
+                SetParts(bar, e.kind, e.parts, e.last_part);
             }
             view.bars.push_back(std::move(bar));
         }
@@ -493,24 +516,16 @@ private:
         int x, y, w, h;
     };
     // one clear call per colour: every square of the list in that colour, clipped to the target
-    static void Fill(VkCommandBuffer commands, const std::vector<Square>& squares, std::uint32_t width, std::uint32_t height,
+    static void Fill(rhi::Recorder& commands, const std::vector<Square>& squares, std::uint32_t width, std::uint32_t height,
                      float r, float g, float b) {
-        std::vector<VkClearRect> rects;
+        std::vector<rhi::Rect> rects;
         for (const Square& q : squares) {
             const int x0 = std::max(0, q.x), y0 = std::max(0, q.y);
             const int x1 = std::min<int>(static_cast<int>(width), q.x + q.w), y1 = std::min<int>(static_cast<int>(height), q.y + q.h);
             if (x1 <= x0 || y1 <= y0) continue;
-            VkClearRect rect = {};
-            rect.rect = {{x0, y0}, {static_cast<std::uint32_t>(x1 - x0), static_cast<std::uint32_t>(y1 - y0)}};
-            rect.layerCount = 1;
-            rects.push_back(rect);
+            rects.push_back({x0, y0, static_cast<std::uint32_t>(x1 - x0), static_cast<std::uint32_t>(y1 - y0)});
         }
-        if (rects.empty()) return;
-        VkClearAttachment attachment = {};
-        attachment.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-        attachment.colorAttachment = 0;
-        attachment.clearValue.color = {{r, g, b, 1.0f}};
-        vkCmdClearAttachments(commands, 1, &attachment, static_cast<std::uint32_t>(rects.size()), rects.data());
+        commands.ClearColorRects(rects, {r, g, b, 1.0f});
     }
 
     // ---- the counter -----------------------------------------------------------------------------------------------------
@@ -532,7 +547,7 @@ private:
         default: return nullptr;  // a space
         }
     }
-    void DrawFps(VkCommandBuffer commands, std::uint32_t width, std::uint32_t height) const {
+    void DrawFps(rhi::Recorder& commands, std::uint32_t width, std::uint32_t height) const {
         const int unit = std::max(1, static_cast<int>(height) / 300);  // a font square, in pixels (half the first size)
         const std::string text = std::to_string(fps.load()) + " FPS";
         std::vector<Square> lit;
@@ -554,7 +569,7 @@ private:
     }
 
     // ---- the hand --------------------------------------------------------------------------------------------------------
-    void DrawHand(VkCommandBuffer commands, const sl::Layout& layout, std::uint32_t width, std::uint32_t height) const {
+    void DrawHand(rhi::Recorder& commands, const sl::Layout& layout, std::uint32_t width, std::uint32_t height) const {
         if (!layout.bottom_shown || layout.bottom.Width() == 0 || layout.bottom.Height() == 0) return;
         const int unit = std::max(2, static_cast<int>(layout.bottom.Width()) / 240);  // a sprite unit, in pixels
         const int tip_x = static_cast<int>(layout.bottom.left + x.load() * (static_cast<float>(layout.bottom.Width()) / 320.0f));
@@ -961,7 +976,7 @@ struct Ini {
         static const Group kGroups[] = {
             {"Game", {"game", "code", "user", "options"}},
             {"Video", {"scale", "fullscreen", "width", "height", "display", "vsync", "fps", "steady", "effects", "aspect", "widescreen", "mode",
-                       "touch_show", "popup_size", "popup_corner", "hide_help", "antialiasing", "bloom", "motion_blur", "depth_of_field", "radial_blur", "haze", "dither", "fov", "fps_counter", "pace", "gpu_thread", "shader_fallback","hd_textures", "hd_texture_max", "gpu", "upscaler", "fsr_quality"}},
+                       "touch_show", "popup_size", "popup_corner", "hide_help", "antialiasing", "bloom", "motion_blur", "depth_of_field", "radial_blur", "haze", "dither", "fov", "fps_counter", "graphics_backend", "frame_generation", "pace", "gpu_thread", "shader_fallback","hd_textures", "hd_texture_max", "gpu", "upscaler", "fsr_quality"}},
             {"Audio", {"volume"}},
             {"Controls", {"kick", "target", "skip_end", "skip_end_hold", "skip_key", "skip_pad", "map_key", "map_pad", "circle_pad_pro", "mouse_camera", "hid_pads", "hidhide_ask"}},
             {"Online", {"nick", "join_address", "host_port", "lobby", "online_touch"}},
@@ -1690,54 +1705,93 @@ int main(int argc, char** argv) {
         }
         SDL_free(displays);
     }
-    SDL_PropertiesID props = SDL_CreateProperties();
-    SDL_SetStringProperty(props, SDL_PROP_WINDOW_CREATE_TITLE_STRING, kCreditsTitle);
-    SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_WIDTH_NUMBER, window_w);
-    SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_HEIGHT_NUMBER, window_h);
-    SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_X_NUMBER, SDL_WINDOWPOS_CENTERED_DISPLAY(display));
-    SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_Y_NUMBER, SDL_WINDOWPOS_CENTERED_DISPLAY(display));
-    SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_FULLSCREEN_BOOLEAN, fullscreen);
-    SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_VULKAN_BOOLEAN, true);
-    SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_RESIZABLE_BOOLEAN, true);
-    SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_HIGH_PIXEL_DENSITY_BOOLEAN, true);
-    SDL_Window* window = SDL_CreateWindowWithProperties(props);
-    SDL_DestroyProperties(props);
+    const std::string gpu = ini.Get("gpu");
+    bool d3d12_available = false;
+    std::shared_ptr<rhi::Backend> d3d12_backend;
+#if defined(C4U_D3D12_RHI) || defined(C4U_FIDELITYFX_EXPERIMENT)
+    const char* executable_dir = SDL_GetBasePath();
+    const std::filesystem::path graphics_dir = WideFromUtf8(executable_dir ? executable_dir : ".");
+    const auto has_dll = [&graphics_dir](const wchar_t* name) {
+        std::error_code ec;
+        return std::filesystem::is_regular_file(graphics_dir / name, ec);
+    };
+#endif
+#ifdef C4U_D3D12_RHI
+    d3d12_available = has_dll(L"dxcompiler.dll") && has_dll(L"spirv-cross-c-shared.dll");
+    if (d3d12_available && ini.Get("graphics_backend") == "d3d12") {
+        auto made = rhi::d3d12::CreateBackend(gpu == "auto" ? std::string{} : gpu, graphics_dir);
+        if (made.ok() && (*made)->Caps().shadow_rgba8_uint) {
+            d3d12_backend = std::move(*made);
+        } else {
+            std::fprintf(stderr, "mh4u-win: DirectX 12 unavailable: %s. Using Vulkan.\n",
+                         made.ok() ? "the adapter cannot render PICA shadow views" : made.error().c_str());
+        }
+    }
+#endif
+    if (!d3d12_available && ini.Get("graphics_backend") == "d3d12") {
+        std::fprintf(stderr, "mh4u-win: DirectX 12 shader runtime is missing. Using Vulkan.\n");
+    }
+    bool use_d3d12 = d3d12_backend != nullptr;
+    const auto make_window = [&] {
+        const SDL_PropertiesID props = SDL_CreateProperties();
+        SDL_SetStringProperty(props, SDL_PROP_WINDOW_CREATE_TITLE_STRING, kCreditsTitle);
+        SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_WIDTH_NUMBER, window_w);
+        SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_HEIGHT_NUMBER, window_h);
+        SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_X_NUMBER, SDL_WINDOWPOS_CENTERED_DISPLAY(display));
+        SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_Y_NUMBER, SDL_WINDOWPOS_CENTERED_DISPLAY(display));
+        SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_FULLSCREEN_BOOLEAN, fullscreen);
+        SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_VULKAN_BOOLEAN, !use_d3d12);
+        SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_RESIZABLE_BOOLEAN, true);
+        SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_HIGH_PIXEL_DENSITY_BOOLEAN, true);
+        SDL_Window* made = SDL_CreateWindowWithProperties(props);
+        SDL_DestroyProperties(props);
+        return made;
+    };
+    SDL_Window* window = make_window();
     if (!window) {
         return Fail("SDL_CreateWindow", SDL_GetError());
     }
     std::printf("mh4u-win: display %u (%s)\n", display, SDL_GetDisplayName(display));
 
-    // The Vulkan instance gets the surface extensions SDL lists for this window (VK_KHR_win32_surface on Windows).
-    rhi::InstanceOptions instance_options;
-    Uint32 extension_count = 0;
-    if (const char* const* names = SDL_Vulkan_GetInstanceExtensions(&extension_count)) {
-        for (Uint32 i = 0; i < extension_count; ++i) {
-            instance_options.extensions.emplace_back(names[i]);
-        }
-    }
-    auto instance = rhi::CreateInstance(instance_options);
-    if (!instance.ok()) {
-        return Fail("CreateInstance", instance.error());
-    }
+    std::shared_ptr<rhi::Instance> instance;
     VkSurfaceKHR vk_surface = VK_NULL_HANDLE;
-    if (!SDL_Vulkan_CreateSurface(window, rhi::NativeInstance(**instance), nullptr, &vk_surface)) {
-        return Fail("SDL_Vulkan_CreateSurface", SDL_GetError());
-    }
     // The 32 MiB allocator blocks are for phones: at 8x and above the screens' images outgrow them and the picture stays
     // black. A desktop card uses the allocator's own (256 MiB) blocks.
     if (!std::getenv("MH4N_VMA_BLOCK_MB")) _putenv_s("MH4N_VMA_BLOCK_MB", "0");
     rhi::BackendOptions backend_options;
-    backend_options.surface = rhi::SurfaceFrom(vk_surface);
+#ifdef C4U_FIDELITYFX_EXPERIMENT
+    const bool fg_vulkan = has_dll(L"amd_fidelityfx_vk.dll");
+    const bool fg_d3d12 = has_dll(L"amd_fidelityfx_dx12.dll");
+    const bool frame_generation_requested = on(ini.Get("frame_generation"), false);
+    bool frame_generation = frame_generation_requested && (use_d3d12 ? fg_d3d12 : fg_vulkan);
+    backend_options.storage_images_without_format = frame_generation && !use_d3d12;
+#endif
     // MODIFIED: gpu = <part of the card's name> picks the graphics card (empty: the program's own choice). MH4N_VULKAN_DEVICE,
     // a diagnostic, still counts first.
-    const std::string gpu = ini.Get("gpu");
-    if (!gpu.empty() && gpu != "auto" && std::getenv("MH4N_VULKAN_DEVICE") == nullptr) backend_options.device = gpu;
-    auto backend = rhi::CreateBackend(*instance, backend_options);
-    if (!backend.ok() && !backend_options.device.empty()) {  // a card that was taken out (or cannot be used) must not stop the game
-        std::fprintf(stderr, "mh4u-win: the chosen graphics card could not be used, taking the automatic one (settings: gpu)\n");
-        backend_options.device.clear();
-        backend = rhi::CreateBackend(*instance, backend_options);
-    }
+    const auto make_backend = [&]() -> rhi::Result<std::shared_ptr<rhi::Backend>> {
+        if (d3d12_backend) return std::move(d3d12_backend);
+        rhi::InstanceOptions instance_options;
+        Uint32 extension_count = 0;
+        if (const char* const* names = SDL_Vulkan_GetInstanceExtensions(&extension_count)) {
+            for (Uint32 i = 0; i < extension_count; ++i) instance_options.extensions.emplace_back(names[i]);
+        }
+        auto created = rhi::CreateInstance(instance_options);
+        if (!created.ok()) return rhi::Error{created.error()};
+        instance = *created;
+        if (!SDL_Vulkan_CreateSurface(window, rhi::NativeInstance(*instance), nullptr, &vk_surface)) {
+            return rhi::Error{SDL_GetError()};
+        }
+        backend_options.surface = rhi::SurfaceFrom(vk_surface);
+        if (!gpu.empty() && gpu != "auto" && !std::getenv("MH4N_VULKAN_DEVICE")) backend_options.device = gpu;
+        auto made = rhi::CreateBackend(instance, backend_options);
+        if (!made.ok() && !backend_options.device.empty()) {
+            std::fprintf(stderr, "mh4u-win: the chosen graphics card could not be used, taking the automatic one (settings: gpu)\n");
+            backend_options.device.clear();
+            made = rhi::CreateBackend(instance, backend_options);
+        }
+        return made;
+    };
+    auto backend = make_backend();
     if (!backend.ok()) {
         return Fail("CreateBackend", backend.error());
     }
@@ -1785,11 +1839,52 @@ int main(int argc, char** argv) {
     };
     sc::Options presenter_options;
     presenter_options.vsync = vsync;
-    auto presenter = sc::Presenter::Create(*backend, sc::Target::Window(backend_options.surface, pixel_w, pixel_h),
-                                           layout, presenter_options);
+#ifdef C4U_FIDELITYFX_EXPERIMENT
+    presenter_options.frame_generation = frame_generation;
+#endif
+    const auto make_presenter = [&]() -> rhi::Result<std::unique_ptr<sc::Presenter>> {
+        if (use_d3d12) {
+            void* hwnd = SDL_GetPointerProperty(SDL_GetWindowProperties(window), SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr);
+            if (!hwnd) return rhi::Error{"SDL did not provide a Windows window handle"};
+            return sc::Presenter::Create(*backend, sc::Target::DxgiWindow(hwnd, pixel_w, pixel_h), layout, presenter_options);
+        }
+        return sc::Presenter::Create(*backend, sc::Target::Window(backend_options.surface, pixel_w, pixel_h), layout,
+                                     presenter_options);
+    };
+    auto presenter = make_presenter();
+    if (!presenter.ok() && use_d3d12) {
+        std::fprintf(stderr, "mh4u-win: DirectX 12 presentation unavailable: %s. Using Vulkan.\n", presenter.error().c_str());
+        backend->reset();
+        SDL_DestroyWindow(window);
+        use_d3d12 = false;
+        window = make_window();
+        if (!window) return Fail("SDL_CreateWindow", SDL_GetError());
+#ifdef C4U_FIDELITYFX_EXPERIMENT
+        frame_generation = frame_generation_requested && fg_vulkan;
+        backend_options.storage_images_without_format = frame_generation;
+        presenter_options.frame_generation = frame_generation;
+#endif
+        backend = make_backend();
+        if (!backend.ok()) return Fail("CreateBackend", backend.error());
+        SDL_GetWindowSizeInPixels(window, &pixel_w, &pixel_h);
+        presenter = make_presenter();
+    }
     if (!presenter.ok()) {
         return Fail("Presenter::Create", presenter.error());
     }
+    std::printf("mh4u-win: graphics backend %s (%s)\n", use_d3d12 ? "D3D12" : "Vulkan", (*backend)->Caps().device_name.c_str());
+#ifdef C4U_FIDELITYFX_EXPERIMENT
+    if (frame_generation) {
+        const int refresh = DisplayHz(window);
+        (*presenter)->SetRefreshHz(refresh);
+        std::printf("mh4u-win: FSR frame generation experiment requested, display %d Hz\n", refresh);
+    }
+    if (const char* path = std::getenv("C4U_FSR_PRESENT_LOG")) {
+        (*presenter)->SetRefreshHz(DisplayHz(window));
+        const auto log = (*presenter)->SetPresentLog(path);
+        if (!log.ok()) std::fprintf(stderr, "mh4u-win: %s\n", log.error().c_str());
+    }
+#endif
 
     g_cursor.presenter.store(presenter->get());
     (*presenter)->SetUiLayer(&g_cursor);
@@ -1969,6 +2064,11 @@ int main(int argc, char** argv) {
             if (a == "0:fps=display") a = "0:fps=" + std::to_string(DisplayHz(window));
             if (a == "0:fps=unlimited") a = "0:fps=1000";  // no limit in practice: the game runs as fast as it can
         }
+        if (use_d3d12 && !user_folder().empty()) {
+            const auto dir = (user_path() / L"cache" / L"pipelines-d3d12").u8string();
+            const std::string utf8(dir.begin(), dir.end());
+            give("--pipeline-dir", utf8.c_str());
+        }
         give("--audio", "sdl");
         give("--input-source", "live");
         give("--input-latch", "none");
@@ -2057,9 +2157,15 @@ int main(int argc, char** argv) {
     bool touching = false;
     // the frame rates in the window's title, once a second: what the game publishes and what the window shows
     auto counter_at = std::chrono::steady_clock::now();
-    std::uint64_t counter_published = 0;
+    std::uint64_t counter_game_frames = 0;
+#ifdef C4U_FIDELITYFX_EXPERIMENT
+    sc::Stats counter_presented{};
+#endif
     auto rate_at = std::chrono::steady_clock::now() + std::chrono::seconds(8);  // (the credits show in the title until then)
     std::uint64_t rate_published = 0, rate_presented = 0;
+#ifdef C4U_FIDELITYFX_EXPERIMENT
+    std::uint64_t rate_generated = 0;
+#endif
     // Discord Rich Presence (ini discord_presence = off to turn it off): the game name and the time played, nothing else
     discord::Presence discord_presence;
     if (game && on(ini.Get("discord_presence"), true)) discord_presence.Start("Monster Hunter 4 Ultimate", "Playing on Caravan4URecomp");
@@ -2073,12 +2179,14 @@ int main(int argc, char** argv) {
     ingame::Overlay menu_overlay;
     {   // the menu's look is drawn on the present thread with Dear ImGui over this device, in the swapchain's format
         int surface_format = static_cast<int>(VK_FORMAT_B8G8R8A8_UNORM);
-        const rhi::VulkanHandles handles = rhi::Handles(**backend);
-        std::uint32_t count = 0;
-        vkGetPhysicalDeviceSurfaceFormatsKHR(handles.physical_device, vk_surface, &count, nullptr);
-        std::vector<VkSurfaceFormatKHR> offered(count);
-        if (count > 0) vkGetPhysicalDeviceSurfaceFormatsKHR(handles.physical_device, vk_surface, &count, offered.data());
-        if (const auto chosen = mh4n::swapchain::ChooseSurfaceFormat(offered)) surface_format = static_cast<int>(chosen->format);
+        if (vk_surface) {
+            const rhi::VulkanHandles handles = rhi::Handles(**backend);
+            std::uint32_t count = 0;
+            vkGetPhysicalDeviceSurfaceFormatsKHR(handles.physical_device, vk_surface, &count, nullptr);
+            std::vector<VkSurfaceFormatKHR> offered(count);
+            if (count > 0) vkGetPhysicalDeviceSurfaceFormatsKHR(handles.physical_device, vk_surface, &count, offered.data());
+            if (const auto chosen = mh4n::swapchain::ChooseSurfaceFormat(offered)) surface_format = static_cast<int>(chosen->format);
+        }
         sc::Presenter* present_thread = presenter->get();
         std::shared_ptr<rhi::Backend> shared_backend = *backend;
         menu_overlay.UseGui([shared_backend, surface_format, present_thread] {
@@ -2091,6 +2199,15 @@ int main(int argc, char** argv) {
     }
     ingame::Host menu_host;
     menu_host.value = [&](const std::string& key) -> std::string {
+        if (key == "graphics_backend_available") return d3d12_available ? "on" : "off";
+        if (key == "graphics_backend") return ini.Get(key, "vulkan");
+#ifdef C4U_FIDELITYFX_EXPERIMENT
+        if (key == "frame_generation_available") {
+            const bool wants_dx12 = d3d12_available && ini.Get("graphics_backend") == "d3d12";
+            return (wants_dx12 ? fg_d3d12 : fg_vulkan) ? "on" : "off";
+        }
+        if (key == "frame_generation") return ini.Get(key, "off");
+#endif
         if (key == "skip_binding") {  // the keyboard key and the controller's button / axis that skip a cutscene
             std::string pad = "-";
             if (skip_pad_kind == 1) {
@@ -2905,6 +3022,11 @@ int main(int argc, char** argv) {
                 }
             }
             typing.OnEvent(event, window);
+#ifdef C4U_FIDELITYFX_EXPERIMENT
+            if (frame_generation && event.type == SDL_EVENT_WINDOW_DISPLAY_CHANGED) {
+                (*presenter)->SetRefreshHz(DisplayHz(window));
+            }
+#endif
             if (event.type == SDL_EVENT_QUIT || event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) {
                 running = false;
             } else if (event.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) {
@@ -3028,24 +3150,49 @@ int main(int argc, char** argv) {
                 last_objects = objects;
             }
         }
-        if (show_fps && std::chrono::steady_clock::now() - counter_at >= std::chrono::seconds(1)) {
-            const sc::Stats counter_stats = (*presenter)->GetStats();
-            const double counter_dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - counter_at).count();
-            (void)counter_stats;
-            const std::uint64_t game_frames = Port::Hooks::GameFrameCount();  // MODIFIED: the game's own frames (a 30 fps cap shows 30; the screen refreshes 60)
-            g_cursor.fps.store(static_cast<int>(std::lround(static_cast<double>(game_frames - counter_published) / counter_dt)));
-            counter_at = std::chrono::steady_clock::now();
-            counter_published = game_frames;
-            (*presenter)->RequestRedraw();  // the counter changed while the game may show nothing new
+        if (const auto now = std::chrono::steady_clock::now(); now - counter_at >= std::chrono::seconds(1)) {
+            const double counter_dt = std::chrono::duration<double>(now - counter_at).count();
+            const std::uint64_t game_frames = Port::Hooks::GameFrameCount();
+            double fps = static_cast<double>(game_frames - counter_game_frames) / counter_dt;
+#ifdef C4U_FIDELITYFX_EXPERIMENT
+            if (frame_generation) {
+                const auto stats = (*presenter)->GetStats();
+                const auto generated = stats.generated - counter_presented.generated;
+                if (generated != 0) {
+                    const auto rendered = stats.rendered_presented - counter_presented.rendered_presented;
+                    // Estimate visible FPS from fresh presents, bounded by the current display's refresh rate.
+                    fps = std::min(static_cast<double>(rendered + generated) / counter_dt,
+                                   static_cast<double>(DisplayHz(window)));
+                }
+                counter_presented = stats;
+            }
+#endif
+            counter_at = now;
+            counter_game_frames = game_frames;
+            if (show_fps) {
+                g_cursor.fps.store(static_cast<int>(std::lround(fps)));
+                (*presenter)->RequestRedraw();
+            }
         }
         if (game && !typing.active && std::chrono::steady_clock::now() >= rate_at + std::chrono::seconds(1) &&
             std::chrono::steady_clock::now() >= mark_until) {
             const sc::Stats now_stats = (*presenter)->GetStats();
             const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - rate_at).count();
             char title[128];
-            std::snprintf(title, sizeof title, "Caravan4URecomp (modified 4u-native) - game %.0f fps, shown %.0f fps",
-                          static_cast<double>(now_stats.published - rate_published) / dt,
-                          static_cast<double>(now_stats.presented - rate_presented) / dt);
+            const double published_rate = static_cast<double>(now_stats.published - rate_published) / dt;
+            const double presented_rate = static_cast<double>(now_stats.presented - rate_presented) / dt;
+#ifdef C4U_FIDELITYFX_EXPERIMENT
+            if (frame_generation) {
+                const double generated_rate = static_cast<double>(now_stats.generated - rate_generated) / dt;
+                std::snprintf(title, sizeof title, "Caravan4URecomp - %.0f presents/s (%.0f generated)",
+                              presented_rate + generated_rate, generated_rate);
+                rate_generated = now_stats.generated;
+            } else
+#endif
+            {
+                std::snprintf(title, sizeof title, "Caravan4URecomp (modified 4u-native) - game %.0f fps, shown %.0f fps",
+                              published_rate, presented_rate);
+            }
             SDL_SetWindowTitle(window, title);
             rate_at = std::chrono::steady_clock::now();
             rate_published = now_stats.published;
@@ -3127,6 +3274,10 @@ int main(int argc, char** argv) {
                 static_cast<unsigned long long>(stats.dropped), stats.swapchain_creations, stats.out_of_date,
                 stats.present_mode, stats.extent_width, stats.extent_height);
     shutdown_step("the presenter's last numbers");
+#ifdef C4U_FIDELITYFX_EXPERIMENT
+    std::printf("mh4u-win: AMD generated %s presents %llu\n", use_d3d12 ? "D3D12" : "Vulkan",
+                static_cast<unsigned long long>(stats.generated));
+#endif
     (*presenter)->SetUiLayer(nullptr);
     g_cursor.menu = nullptr;
     g_cursor.presenter.store(nullptr);
@@ -3137,7 +3288,7 @@ int main(int argc, char** argv) {
     presenter->reset();
     shutdown_step("the presenter gone");
     rhi::sync::ReleaseRetired(**backend);  // the images of the last frames still hold the device (WP89 M1)
-    SDL_Vulkan_DestroySurface(rhi::NativeInstance(**instance), vk_surface, nullptr);
+    if (vk_surface) SDL_Vulkan_DestroySurface(rhi::NativeInstance(*instance), vk_surface, nullptr);
     backend->reset();
     shutdown_step("the graphics device let go");
     if (!ini.path.empty()) {

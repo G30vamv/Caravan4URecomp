@@ -4,6 +4,9 @@
 
 #include "formats.h"
 #include "gpu/backend/core/impl.h"
+#ifdef C4U_D3D12_RHI
+#include "gpu/backend/core/d3d12_backend.h"
+#endif
 
 #include <initializer_list>
 
@@ -116,6 +119,11 @@ ChosenFormat ChooseFormatWith(Format format, FormatUse use, const Capabilities& 
 }  // namespace targets
 
 FormatSupport Backend::QueryFormat(Format format) const {
+#ifdef C4U_D3D12_RHI
+    if (const auto& dx = impl().d3d12) {
+        return d3d12::QueryImageFormat(*dx->device->d3d, format);
+    }
+#endif
     const auto info = targets::Describe(format);
     if (info.vk == VK_FORMAT_UNDEFINED) {
         return {};

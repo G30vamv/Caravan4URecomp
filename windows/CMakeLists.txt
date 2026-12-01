@@ -67,7 +67,18 @@ target_link_libraries(mh4u-win PRIVATE mh4u_win_modules mh4n_warnings SDL3::SDL3
 # the swapchain, present and screen_layout headers are included as "swapchain/..."; screen_layout.h includes the port's platform.h
 target_include_directories(mh4u-win PRIVATE ${MH4N_DIR}/native/src ${MH4N_DIR}/native/app ${MH4N_DIR}/port/src)
 
+if (WIN32 AND C4U_PLUME_D3D12_DIR)
+    add_executable(mh4u-d3d12-probe EXCLUDE_FROM_ALL d3d12_rhi_probe.cpp)
+    target_link_libraries(mh4u-d3d12-probe PRIVATE mh4n_gpu_backend_core mh4n_gpu_backend_targets mh4n_gpu_backend_sync mh4n_warnings)
+endif()
+
 # Dear ImGui's Vulkan backend, built against the loader's functions (it is given them at run time, as the shared app does)
 set(MH4N_IMGUI_VULKAN_DIR "${MH4N_DIR}/port/app/third_party/imgui")
 target_include_directories(mh4u-win PRIVATE "${MH4N_IMGUI_VULKAN_DIR}" "${MH4N_IMGUI_VULKAN_DIR}/backends")
 set_source_files_properties(imgui_vulkan_backend.cpp PROPERTIES COMPILE_OPTIONS "-w")
+if (WIN32 AND C4U_PLUME_D3D12_DIR)
+    set(imgui_dx12 "${MH4N_IMGUI_VULKAN_DIR}/backends/imgui_impl_dx12.cpp")
+    target_sources(mh4u-win PRIVATE "${imgui_dx12}")
+    set_source_files_properties("${imgui_dx12}" PROPERTIES COMPILE_OPTIONS "-w")
+    target_link_libraries(mh4u-win PRIVATE d3dcompiler)
+endif()

@@ -230,6 +230,7 @@ struct DisplayFrame {
     // A draw since the previous frame used the gas mode (fog mode 7). Azahar draws no gas, so
     // the cross-model image checks report such frames and do not judge them (N2b rule 9).
     bool gas = false;
+    std::optional<u64> gpu_time_ns;
 };
 
 // ---- the interfaces ---------------------------------------------------------------------------
@@ -240,6 +241,7 @@ class ScreenSink {
 public:
     virtual ~ScreenSink() = default;
     virtual void Publish(const DisplayFrame& frame) = 0;
+    virtual bool WantsGpuTime() const { return false; }
     // The sink shows shared pictures (SharedPicture), or never looks at the screens (a frame counter). A display whose
     // sinks all say so may give a screen in that form (the native renderer's screens on Android); the screens it has no
     // such picture of still come as before. Asked when the sink is added.

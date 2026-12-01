@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cstdint>
 #include <mutex>
@@ -24,18 +25,31 @@ struct Part {
     std::int16_t break_left = 0, break_full = 0;    // the same for its next break (full <= 0: it does not break)
     std::uint8_t broken = 0;                        // times it was broken
     std::uint8_t breaks = 0;                        // times it can be broken
+    std::uint8_t flinches = 0;
+    std::uint16_t flinch_breaks = 0;  // one bit per stagger count that changes the part's model
 };
 using Parts = std::array<Part, PART_COUNT>;
 
 struct BreakCount {
     int done = 0, total = 0;
 };
+inline BreakCount CountPartBreaks(const Part& part) {
+    const auto reached = (1u << std::min<unsigned>(part.flinches + 1u, 16u)) - 1u;
+    const unsigned flinch_breaks = part.flinch_breaks;
+    BreakCount count{std::popcount(flinch_breaks & reached), std::popcount(flinch_breaks)};
+    if (part.break_full > 0) {
+        count.done += std::min(part.broken, part.breaks);
+        count.total += part.breaks;
+    }
+    return count;
+}
+
 inline BreakCount CountBreaks(const Parts& parts) {
     BreakCount out;
     for (const Part& p : parts) {
-        if (p.break_full <= 0) continue;
-        out.total += p.breaks;
-        out.done += std::min(p.broken, p.breaks);
+        const auto count = CountPartBreaks(p);
+        out.total += count.total;
+        out.done += count.done;
     }
     return out;
 }
@@ -62,6 +76,23 @@ inline int PartHit(const Parts& before, const Parts& now) {
 inline int PartPercent(std::int16_t left, std::int16_t full) {
     if (full <= 0) return -1;
     return std::clamp((full - std::max<int>(left, 0)) * 100 / full, 0, 100);
+}
+
+inline int BreakPercent(const Part& part) {
+    const auto count = CountPartBreaks(part);
+    if (count.total == 0) return -1;
+    if (count.done == count.total) return 100;
+    if (part.break_full > 0 && part.broken < part.breaks) {
+        return PartPercent(part.break_left, part.break_full);
+    }
+    const unsigned reached = (1u << std::min<unsigned>(part.flinches + 1u, 16u)) - 1u;
+    const unsigned next = part.flinch_breaks & ~reached;
+    const unsigned previous = part.flinch_breaks & reached;
+    if (next == 0) return -1;
+    const int first = previous ? static_cast<int>(std::bit_width(previous)) - 1 : 0;
+    const int last = std::countr_zero(next);
+    return ((static_cast<int>(part.flinches) - first) * 100 +
+            std::max(0, PartPercent(part.flinch_left, part.flinch_full))) / (last - first);
 }
 
 // What one frame's read of a monster gives.

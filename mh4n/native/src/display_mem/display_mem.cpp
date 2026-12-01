@@ -335,6 +335,7 @@ void DisplayMemGpu::AddScreenSink(present::ScreenSink* sink) {
     shared_wanted_ = std::all_of(sinks_.begin(), sinks_.end(),
                                  [](auto* item) { return item->WantsSharedPictures(); });
     direct_wanted_ = std::all_of(sinks_.begin(), sinks_.end(), [](auto* item) { return item->WantsBackendImages(); });
+    gpu_time_wanted_ |= sink->WantsGpuTime();
 }
 
 void DisplayMemGpu::RemoveScreenSink(present::ScreenSink* sink) {
@@ -343,6 +344,7 @@ void DisplayMemGpu::RemoveScreenSink(present::ScreenSink* sink) {
                                                    [](auto* item) { return item->WantsSharedPictures(); });
     direct_wanted_ = !sinks_.empty() && std::all_of(sinks_.begin(), sinks_.end(),
                                                    [](auto* item) { return item->WantsBackendImages(); });
+    gpu_time_wanted_ = std::any_of(sinks_.begin(), sinks_.end(), [](auto* item) { return item->WantsGpuTime(); });
 }
 
 void DisplayMemGpu::VBlank(u32 screen) {
@@ -376,6 +378,7 @@ void DisplayMemGpu::PublishVBlank(u32 screen, const FrameInfo* frame_info) {
     inner_->VBlank(screen);
     if (screen != 0) return;
     ++counter_vblanks_;
+    std::optional<u64> gpu_time_ns;
     {
         // A stall (the game thread took long between two VBlanks): say what it was busy with (the first 200)
         const auto now = std::chrono::steady_clock::now();
@@ -392,15 +395,16 @@ void DisplayMemGpu::PublishVBlank(u32 screen, const FrameInfo* frame_info) {
         if (last_vblank_time_.time_since_epoch().count() != 0) {
             // Pacing of the vblanks themselves: how even the game's own beat is (the log shows it every 600)
             auto& stats = refresh_stats_;
-            // (read only in a diagnostic run, C4U_GPU_TIME=1 in the environment: the normal program does not ask the device for it)
+            // Log in diagnostic runs. The presenter can also request the sample for frame generation.
 #ifdef C4U_GPU_TIME_LOG  // (a test build, not -Release: always read)
             static const bool gpu_time_log = true;
 #else
             static const bool gpu_time_log = std::getenv("C4U_GPU_TIME") != nullptr;
 #endif
-            if (auto* debug = gpu_time_log ? dynamic_cast<gpu::GpuDebug*>(&Inner()) : nullptr) {
-                if (const auto ns = debug->TakeFrameGpuTimeNs()) {
-                    const double ms = static_cast<double>(*ns) / 1e6;
+            if (auto* debug = (gpu_time_log || gpu_time_wanted_) ? dynamic_cast<gpu::GpuDebug*>(&Inner()) : nullptr) {
+                gpu_time_ns = debug->TakeFrameGpuTimeNs();
+                if (gpu_time_log && gpu_time_ns) {
+                    const double ms = static_cast<double>(*gpu_time_ns) / 1e6;
                     stats.gpu_total_ms += ms;
                     stats.gpu_worst_ms = std::max(stats.gpu_worst_ms, ms);
                     ++stats.gpu_samples;
@@ -435,6 +439,7 @@ void DisplayMemGpu::PublishVBlank(u32 screen, const FrameInfo* frame_info) {
     frame.sequence = next_sequence_;
     frame.game_frame = info.game_frame;
     frame.tick = info.tick;
+    frame.gpu_time_ns = gpu_time_ns;
     // A big picture (a high internal resolution) can cost more to build than a vblank lasts, and the building runs on the
     // emulation thread: the game would never catch up. Past a few ms every second vblank is skipped (the screens stay as
     // they were published) so the game keeps its time.

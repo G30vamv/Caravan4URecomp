@@ -292,7 +292,13 @@ class C4ULauncherApp(C4ULogic):
         outer = QVBoxLayout(self.window)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.addWidget(self.backdrop)
-        self.form = OptionsForm(c4u_options, self.store, self.language, self._option_changed) if c4u_options else None
+        def bundled(name):
+            return os.path.isfile(os.path.join(self.base_dir, name))
+        has_d3d12 = all(bundled(name) for name in ("dxcompiler.dll", "spirv-cross-c-shared.dll"))
+        frame_generation = {key for key, dll in (("vulkan", "amd_fidelityfx_vk.dll"),
+                                                  ("d3d12", "amd_fidelityfx_dx12.dll")) if bundled(dll)}
+        self.form = OptionsForm(c4u_options, self.store, self.language, self._option_changed,
+                                d3d12=has_d3d12, frame_generation=frame_generation) if c4u_options else None
         self.build_ui()
 
         self.poll = QTimer()

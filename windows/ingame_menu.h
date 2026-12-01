@@ -28,7 +28,7 @@
 
 #include <SDL3/SDL.h>
 
-#include "gpu/backend/vulkan_access.h"
+#include "gpu/backend/rhi.h"
 #include "addr_parse.h"
 #include "menu_gui.h"
 #include "menu_text.h"
@@ -175,7 +175,7 @@ public:
         return g;
     }
 
-    void Draw(VkCommandBuffer commands, void* recorder, std::uint32_t width, std::uint32_t height) const {
+    void Draw(mh4n::gpu::rhi::Recorder& commands, std::uint32_t width, std::uint32_t height) const {
         std::vector<Line> lines;
         View view;
         SetupView setup;
@@ -193,10 +193,10 @@ public:
             if (!gui_) gui_failed_ = true;
         }
         if (setup_open) {  // (the first start without the look is the console's, which the shell falls back to)
-            if (gui_) gui_->DrawSetup(recorder, setup, width, height);
+            if (gui_) gui_->DrawSetup(&commands, setup, width, height);
             return;
         }
-        if (gui_ && gui_->Draw(recorder, view, width, height)) return;
+        if (gui_ && gui_->Draw(&commands, view, width, height)) return;
         struct Sq {
             int x, y, w, h;
         };
@@ -234,22 +234,14 @@ public:
             }
         }
         const auto fill_rects = [&](const std::vector<Sq>& squares, float r, float g, float b) {
-            std::vector<VkClearRect> rects;
+            std::vector<mh4n::gpu::rhi::Rect> rects;
             for (const Sq& q : squares) {
                 const int xa = std::max(0, q.x), ya = std::max(0, q.y);
                 const int xb = std::min<int>(static_cast<int>(width), q.x + q.w), yb = std::min<int>(static_cast<int>(height), q.y + q.h);
                 if (xb <= xa || yb <= ya) continue;
-                VkClearRect rect = {};
-                rect.rect = {{xa, ya}, {static_cast<std::uint32_t>(xb - xa), static_cast<std::uint32_t>(yb - ya)}};
-                rect.layerCount = 1;
-                rects.push_back(rect);
+                rects.push_back({xa, ya, static_cast<std::uint32_t>(xb - xa), static_cast<std::uint32_t>(yb - ya)});
             }
-            if (rects.empty()) return;
-            VkClearAttachment attachment = {};
-            attachment.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-            attachment.colorAttachment = 0;
-            attachment.clearValue.color = {{r, g, b, 1.0f}};
-            vkCmdClearAttachments(commands, 1, &attachment, static_cast<std::uint32_t>(rects.size()), rects.data());
+            commands.ClearColorRects(rects, {r, g, b, 1.0f});
         };
         fill_rects(border, 0.75f, 0.78f, 0.90f);
         fill_rects(fill, 0.04f, 0.06f, 0.14f);
@@ -994,7 +986,7 @@ private:
             {"monster_hp_size", "The size of the monster's life plate, in percent of its normal size (50 to 200)."},
             {"monster_hp_pos", "Where the monster's life plate (and the damage meter under it) goes: top right, top left or top middle."},
             {"monster_hp_percent", "Writes the percent of life left over the bar of the monster's plate."},
-            {"monster_parts", "Under the monster's life bar: the breaks done, and how close the zone you hit last is to flinching and breaking. It only reads the game memory, so it is fine online."},
+            {"monster_parts", "Shows each zone's stagger and break progress and highlights the last hit. It only reads the game memory."},
             {"monster_size", "Under the monster's life bar: its size and the crown it would give on the guild card. It only reads the game memory, so it is fine online."},
             {"damage_meter", "A mod of this program: under the monster's life plate it shows the damage the monster has taken (total, damage a second over the last 10 seconds, and the last hit). It counts every drop of the monster's life, whoever dealt it, so online it also counts the other hunters. It only reads the game memory, so it is fine online."},
             {"damage_mult", "A cheat: the damage of your own hits on large monsters is multiplied (1x is off). It changes the game's memory: it can break an online hunt or a save. Use it at your own risk."},
@@ -1047,6 +1039,14 @@ private:
             items.push_back(Choice("Hide the help boxes", "hide_help", {"off", "on"}));
             items.push_back(Choice("Widescreen", "widescreen", {"off", "match", "16:9", "16:10", "21:9"}, true));
             items.push_back(Choice("Internal resolution", "scale", {"auto", "1", "2", "3", "4", "5", "6", "7", "8"}, true));
+            if (host_.value("graphics_backend_available") == "on") {
+                items.push_back(Choice("Graphics backend", "graphics_backend", {"vulkan", "d3d12"}, true));
+            }
+#ifdef C4U_FIDELITYFX_EXPERIMENT
+            if (host_.value("frame_generation_available") == "on") {
+                items.push_back(Choice("FSR Frame Generation", "frame_generation", {"off", "on"}, true));
+            }
+#endif
 #ifndef C4U_NO_FSR  // (a diagnostic build has no FSR: not even the rows)
             items.push_back(Choice("Upscaler (AMD FSR 1.0)", "upscaler", {"off", "fsr"}));
             items.push_back(Choice("FSR quality", "fsr_quality", {"quality", "ultra", "balanced", "performance"}, true));

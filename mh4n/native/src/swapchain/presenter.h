@@ -55,6 +55,7 @@ struct Target {
     gpu::rhi::SurfaceHandle surface;  // none: offscreen
     u32 width = 0;                    // the first size; Resize changes it (a surface that dictates its size ignores it)
     u32 height = 0;
+    void* native_window = nullptr;    // HWND for DXGI
 
     static Target Window(gpu::rhi::SurfaceHandle surface, u32 width, u32 height) {
         return Target{surface, width, height};
@@ -62,8 +63,11 @@ struct Target {
     static Target Offscreen(u32 width, u32 height) {
         return Target{{}, width, height};
     }
+    static Target DxgiWindow(void* hwnd, u32 width, u32 height) {
+        return Target{{}, width, height, hwnd};
+    }
     bool IsOffscreen() const {
-        return !surface;
+        return !surface && !native_window;
     }
 };
 
@@ -77,11 +81,14 @@ struct Options {
     // the queue: the layer's record of the fence wait races with that thread's vkQueueSubmit and then reports
     // SYNC-HAZARD-WRITE-AFTER-PRESENT for a correct protocol (presentation.md). A real driver needs it not.
     bool acquire_wait_under_queue_lock = false;
+    bool frame_generation = false;
 };
 
 struct Stats {
     u64 published = 0;           // Publish calls
     u64 presented = 0;           // presents (a redraw is one, an offscreen "present" too)
+    u64 generated = 0;           // additional interpolation presents submitted to Vulkan
+    u64 rendered_presented = 0;  // fresh top-screen images presented while tracking frame generation
     u64 composed = 0;            // compositions (a swapchain image or the offscreen target drawn)
     u64 dropped = 0;             // frames never shown: replaced in the mailbox, discarded while minimised or unpresentable
     u64 redraws = 0;             // presents of the last frame again (RequestRedraw, a resize, leaving minimised)
@@ -147,6 +154,7 @@ public:
     // present::ScreenSink. Any thread; returns at once, whatever the present thread is doing.
     void Publish(const present::DisplayFrame& frame) override;
     bool WantsBackendImages() const override { return true; }
+    bool WantsGpuTime() const override;
 
     // The layer the compositor calls after the screens (N2b-11). The layer must stay alive until SetUiLayer(nullptr)
     // returns: that call waits for a composition in progress, after which the layer is not called again. Called by the

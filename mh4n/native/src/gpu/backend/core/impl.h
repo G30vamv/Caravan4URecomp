@@ -12,6 +12,7 @@
 #include <mutex>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "gpu/backend/core/policy.h"
@@ -25,16 +26,20 @@
 
 namespace mh4n::gpu::rhi {
 
+#ifdef C4U_D3D12_RHI
+namespace d3d12 { struct DeviceState; struct SamplerSet; struct SamplerTable; }
+#endif
+
 // ---- Instance ------------------------------------------------------------------------------------
 
 struct Instance::Impl {
     ~Impl();
-    std::unique_ptr<::plume::RenderInterface> interface; // a ::plume::VulkanInterface
+    std::unique_ptr<::plume::RenderInterface> render_interface; // a ::plume::VulkanInterface
     std::vector<std::string> enabled_extensions;
     std::unique_ptr<DebugMessageHandler> debug_handler; // the messenger's user data
     VkDebugUtilsMessengerEXT messenger = VK_NULL_HANDLE;
 
-    ::plume::VulkanInterface* vulkan() const { return static_cast<::plume::VulkanInterface*>(interface.get()); }
+    ::plume::VulkanInterface* vulkan() const { return static_cast<::plume::VulkanInterface*>(render_interface.get()); }
 };
 
 // ---- The per-backend state of the other modules --------------------------------------------------
@@ -91,6 +96,9 @@ struct Backend::Impl : std::enable_shared_from_this<Backend::Impl> {
     std::mutex* queue_mutex = nullptr;
     u32 queue_family = 0;
     VkQueue vk_queue = VK_NULL_HANDLE;
+#ifdef C4U_D3D12_RHI
+    std::unique_ptr<d3d12::DeviceState> d3d12;
+#endif
 
     // Submission. Values are assigned and the work submitted under `submit_mutex` (taken before the queue
     // mutex, never the other way), so signalled values rise in submission order. With the `timeline` bit
@@ -106,7 +114,7 @@ struct Backend::Impl : std::enable_shared_from_this<Backend::Impl> {
     std::atomic<TimelineValue> fence_completed{0};
     // VK_ERROR_DEVICE_LOST was seen (DeviceLost, submit.cpp): the waits return at once from then on
     std::atomic<bool> device_lost{false};
-    void DeviceLost(const char* where, VkResult result);
+    void DeviceLost(const char* where, int result);
 
     // Command lists: reused once the value they were submitted with has passed.
     std::mutex list_mutex;
@@ -174,6 +182,9 @@ struct Recorder::Impl {
     // Called with the submission's value when the recorder is submitted, or with 0 when it is dropped.
     // Rings and binding arenas stamp the space and the sets they gave this recorder with it.
     std::vector<std::function<void(TimelineValue)>> on_submit;
+#ifdef C4U_D3D12_RHI
+    std::vector<std::shared_ptr<d3d12::SamplerTable>> d3d12_sampler_tables;
+#endif
 
     // The other modules' per-recorder state, in the pattern of Backend::Impl's slots: a pointer to a type the
     // owner defines (targets/: the open pass, its attachments, the feedback copies of the recorder; state/:
@@ -197,6 +208,18 @@ struct Recorder::Impl {
         u32 offset_count = 0;
     };
     std::array<BoundSet, 4> bound_sets{};
+#ifdef C4U_D3D12_RHI
+    struct D3D12Bindings {
+        struct Bound {
+            const BindingSet::Impl* set = nullptr;
+            u64 revision = 0;
+            std::array<u32, 4> offsets{};
+            size_t offset_count = 0;
+        };
+        std::array<Bound, 4> sets{};
+        u64 unbound_sets = 0;
+    } d3d12_bindings;
+#endif
     bool viewport_known = false, scissor_known = false;
     Viewport viewport{};
     Rect scissor{};
@@ -211,6 +234,9 @@ struct Recorder::Impl {
         bool viewport_known = false, scissor_known = false;
         Viewport viewport{};
         Rect scissor{};
+#ifdef C4U_D3D12_RHI
+        D3D12Bindings d3d12_bindings{};
+#endif
     };
     std::unique_ptr<::plume::RenderCommandList> other;
     ListState other_state;
@@ -218,6 +244,10 @@ struct Recorder::Impl {
     void SwapLists() {
         std::swap(list, other);
         ListState current{in_pass, attachmentless_pass, pipeline, bound_sets, viewport_known, scissor_known, viewport, scissor};
+#ifdef C4U_D3D12_RHI
+        current.d3d12_bindings = d3d12_bindings;
+        d3d12_bindings = other_state.d3d12_bindings;
+#endif
         in_pass = other_state.in_pass;
         attachmentless_pass = other_state.attachmentless_pass;
         pipeline = other_state.pipeline;
@@ -248,14 +278,25 @@ struct BindingSet::Impl {
     std::shared_ptr<Backend::Impl> backend;
     std::unique_ptr<::plume::RenderDescriptorSet> set;
     BindingSetDesc desc;
+#ifdef C4U_D3D12_RHI
+    struct BufferRange { const Buffer* buffer = nullptr; u64 offset = 0; u64 size = 0; };
+    std::vector<u32> descriptor_indices;
+    std::vector<u32> dynamic_slots;
+    std::vector<BufferRange> dynamic_buffers;
+    std::shared_ptr<d3d12::SamplerSet> samplers;
+    u64 d3d12_binding_revision = 0;
+#endif
 };
 
 struct Pipeline::Impl {
     std::shared_ptr<Backend::Impl> backend;
-    std::unique_ptr<::plume::RenderPipelineLayout> layout;
+    std::shared_ptr<::plume::RenderPipelineLayout> layout;
     std::unique_ptr<::plume::RenderPipeline> pipeline; // destroyed before the layout
     bool compute = false;
     std::vector<BindingSetDesc> sets;
+#ifdef C4U_D3D12_RHI
+    std::vector<u32> dynamic_root_base;
+#endif
 };
 
 // ---- Functions the other modules use -------------------------------------------------------------
@@ -268,6 +309,8 @@ inline constexpr bool kRhiChecks = false;
 #endif
 
 namespace core {
+
+std::shared_ptr<Backend> AdoptBackend(std::shared_ptr<Backend::Impl> impl);
 
 // Submits a recorder's command list with `waits` (each keeps its own stage) and returns the value its
 // completion signals. The one path every Submit takes, through the submit lock; checks the order and the
@@ -294,7 +337,7 @@ Result<std::shared_ptr<BindingSet>> MakeBindingSet(const std::shared_ptr<Backend
                                                    const BindingSetDesc& desc, bool buffers_only);
 
 // A pipeline layout of the vendored backend for these set shapes (set index = position).
-std::unique_ptr<::plume::RenderPipelineLayout> MakePipelineLayout(Backend::Impl& backend,
+std::shared_ptr<::plume::RenderPipelineLayout> MakePipelineLayout(Backend::Impl& backend,
                                                                   const std::vector<BindingSetDesc>& sets);
 
 // The stage group of the vendored backend for a Stage.

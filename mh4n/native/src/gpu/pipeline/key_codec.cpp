@@ -84,6 +84,7 @@ void EncodeKey(const native::PipelineKey& key, std::vector<u8>& out) {
     }
     EncodeState(key.state, out);
     out.insert(out.end(), {static_cast<u8>(key.topology), static_cast<u8>(key.color_format), static_cast<u8>(key.depth_format)});
+    if (key.stencil_masks != 0xffff) disk::Append(out, key.stencil_masks);
 }
 
 std::vector<u8> EncodeKey(const native::PipelineKey& key) {
@@ -129,6 +130,7 @@ std::optional<native::PipelineKey> DecodeKey(std::span<const u8> bytes) {
     key.topology = in.Enum<rhi::Topology::TriangleFan>();
     key.color_format = in.Enum<rhi::Format::Rgba16Sint>();
     key.depth_format = in.Enum<rhi::Format::Rgba16Sint>();
+    if (in.Remaining() == sizeof(key.stencil_masks)) key.stencil_masks = in.Read<u16>();
     return in.Done() ? std::optional{key} : std::nullopt;
 }
 

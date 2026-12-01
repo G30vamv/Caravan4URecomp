@@ -81,10 +81,10 @@ inline const std::vector<rhi::BindingSetDesc>& PipelineLayoutSets() {
             {binding::kVsPicaUniforms, rhi::BindingType::UniformBufferDynamic},
             {binding::kVsUniforms, rhi::BindingType::UniformBufferDynamic},
             {binding::kFragmentBlock, rhi::BindingType::UniformBufferDynamic},
-            {binding::kLutLf, rhi::BindingType::StorageBuffer},
-            {binding::kLutRg, rhi::BindingType::StorageBuffer},
-            {binding::kLutRgba, rhi::BindingType::StorageBuffer},
-            {binding::kPullWords, rhi::BindingType::StorageBuffer},
+            {binding::kLutLf, rhi::BindingType::StorageBuffer, true},
+            {binding::kLutRg, rhi::BindingType::StorageBuffer, true},
+            {binding::kLutRgba, rhi::BindingType::StorageBuffer, true},
+            {binding::kPullWords, rhi::BindingType::StorageBuffer, true},
         }},
         rhi::BindingSetDesc{{
             {binding::kTex0, rhi::BindingType::SampledImage},
@@ -109,7 +109,7 @@ inline const std::vector<rhi::BindingSetDesc>& PipelineLayoutSets() {
 inline const std::vector<rhi::BindingSetDesc>& FixupPassSets() {
     static const std::vector<rhi::BindingSetDesc> sets = {
         rhi::BindingSetDesc{{
-            {shader::kBindingPassUniformWords, rhi::BindingType::StorageBuffer},
+            {shader::kBindingPassUniformWords, rhi::BindingType::StorageBuffer, true},
             {shader::kBindingPassParams, rhi::BindingType::UniformBufferDynamic},
             {binding::kPullWords, rhi::BindingType::StorageBuffer},
         }},

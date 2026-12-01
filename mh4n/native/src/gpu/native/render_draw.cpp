@@ -12,7 +12,6 @@
 #include <type_traits>
 
 #include "gpu/backend/state/state.h"
-#include "gpu/backend/vulkan_access.h"
 #include "gpu/fbops/fixed_function.h"
 #include "gpu/fragment/lighting/fixup.h"
 #include "gpu/fragment/profile.h"
@@ -47,13 +46,6 @@ struct Coordinates {
 
 u32 SurfaceAddress(u32 word) {
     return (word & 0x0fffffff) * 8;
-}
-
-bool IntegratedGpu(const rhi::Backend& backend) {
-    const auto handles = rhi::Handles(backend);
-    VkPhysicalDeviceProperties properties{};
-    vkGetPhysicalDeviceProperties(handles.physical_device, &properties);
-    return properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
 }
 
 bool ValidTarget(const SurfaceKey& key) {
@@ -236,6 +228,7 @@ bool Renderer::Init() {
                 fragment::lighting::FixupStageInputs inputs{};
                 inputs.num_outputs = stage.num_outputs;
                 inputs.clip_distance = true;
+                inputs.flip_clip_y = stage.flip_clip_y;
                 const size_t count = std::min(inputs.semantic_map.size(), stage.semantic_map.size());
                 for (size_t i = 0; i < count; ++i) {
                     inputs.semantic_map[i] = {stage.semantic_map[i].attribute, stage.semantic_map[i].component};
@@ -427,6 +420,10 @@ void Renderer::RecordDraw(const pica::DrawCall& source, DrawDesc& draw, Surface*
         }
     }
 
+    const auto dynamic = fbops::MakeDynamicState(state);
+    if (draw.state.stencil_test && !backend_->Caps().dynamic_stencil_masks) {
+        draw.stencil_masks = static_cast<u16>((dynamic.stencil_compare_mask & 0xff) | (dynamic.stencil_write_mask & 0xff) << 8);
+    }
     const auto plan = rhi::state::PlanPipeline(draw.state, backend_->Caps());
     if (!plan) {
         cpu_.NoteDraw(source);
@@ -541,7 +538,6 @@ void Renderer::RecordDraw(const pica::DrawCall& source, DrawDesc& draw, Surface*
         return;
     }
 
-    const auto dynamic = fbops::MakeDynamicState(state);
     fbops::ApplyDynamicState(recorder, dynamic, plan->constants_from_alpha);
     const auto result = composer_->Draw(recorder, draw);
     if (!result || result->skipped) {
@@ -635,7 +631,7 @@ void Renderer::Draw(const pica::DrawCall& source, bool touch_shown) {
         }
 
         const u32 smaller_scale = (failed_color || failed_depth) && scale_ > 1
-            ? LowerTargetScale(scale_, IntegratedGpu(*backend_)) : 0;
+            ? LowerTargetScale(scale_, backend_->Caps().integrated_gpu) : 0;
         if (!smaller_scale) {
             if (!shadow && !color && !depth && (failed_color || failed_depth)) {
                 auto& failure = counters_[kGpuTargetFailed];

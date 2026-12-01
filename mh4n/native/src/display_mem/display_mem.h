@@ -111,6 +111,7 @@ private:
     gpu_capture::DisplayShadow shadow_;
     std::vector<present::ScreenSink*> sinks_;
     bool shared_wanted_ = false;  // every sink shows shared pictures
+    bool gpu_time_wanted_ = false;
     bool direct_wanted_ = false;  // every sink draws backend images
     bool direct_asked_ = false;
     std::optional<present::ScreenImage> BuildBackendScreen(u32 screen, u32 columns);

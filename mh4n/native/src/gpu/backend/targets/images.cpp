@@ -5,6 +5,9 @@
 #include <fmt/format.h>
 
 #include "gpu/backend/targets/impl.h"
+#ifdef C4U_D3D12_RHI
+#include "gpu/backend/d3d12_access.h"
+#endif
 
 namespace mh4n::gpu::rhi {
 
@@ -131,7 +134,14 @@ VkImageView GetView(Image::Impl& image, ImageView view) {
     // Patch 04: a colour attachment stays in GENERAL inside the pass too.
     desc.colorAttachmentsGeneralLayout = true;
     std::unique_ptr<::plume::RenderFramebuffer> framebuffer = backend.device_owner->createFramebuffer(desc);
-    if (framebuffer == nullptr || static_cast<::plume::VulkanFramebuffer*>(framebuffer.get())->vk == VK_NULL_HANDLE) {
+    if (!framebuffer) return nullptr;
+#ifdef C4U_D3D12_RHI
+    if (backend.d3d12) {
+        const auto& dx = *static_cast<::plume::D3D12Framebuffer*>(framebuffer.get());
+        if ((color && dx.colorHandles.size() != 1) || (depth && dx.depthHandle.ptr == 0)) return nullptr;
+    } else
+#endif
+    if (static_cast<::plume::VulkanFramebuffer*>(framebuffer.get())->vk == VK_NULL_HANDLE) {
         return nullptr;
     }
     return data.framebuffers.emplace(key, std::move(framebuffer)).first->second.get();
@@ -178,10 +188,17 @@ Result<std::shared_ptr<Image>> MakeImage(const std::shared_ptr<Backend::Impl>& b
     const bool target = (depth || !compressed) && support.attachment;
     if (depth && !support.attachment) return Error{where + "the device cannot draw to this depth format"};
     if (desc.shadow_source) {
+#ifdef C4U_D3D12_RHI
+        if (backend.d3d12 && (!backend.caps.shadow_rgba8_uint || stored != Format::Rgba8Unorm)) {
+            return Error{where + "the D3D12 shadow path requires rasterizer-ordered RGBA8 UINT views"};
+        }
+#endif
         if (depth || compressed || TexelBytes(stored) != 4 || stored == Format::Rgba8Snorm) {
             return Error{where + "a shadow source is a 32-bit unsigned-normalised colour image (Rgba8)"};
         }
-        if (!tmp.QueryFormat(Format::R32Uint).storage) return Error{where + "the device cannot store to R32_UINT"};
+        if (!backend.caps.shadow_rgba8_uint && !tmp.QueryFormat(Format::R32Uint).storage) {
+            return Error{where + "the device cannot store to R32_UINT"};
+        }
     }
 
     ::plume::RenderTextureDesc plume_desc = ::plume::RenderTextureDesc::Texture2D(
@@ -195,6 +212,9 @@ Result<std::shared_ptr<Image>> MakeImage(const std::shared_ptr<Backend::Impl>& b
         // Storage usage only on the images that become shadow sources (metal.md 3.2). The mutable-format flag is
         // what lets the R32_UINT view of an RGBA8 image exist; plume has no format list (VkImageFormatListCreateInfo).
         plume_desc.flags |= ::plume::RenderTextureFlag::STORAGE | ::plume::RenderTextureFlag::MUTABLE_FORMAT;
+#ifdef C4U_D3D12_RHI
+        if (backend.d3d12) plume_desc.flags |= ::plume::RenderTextureFlag::UNORDERED_ACCESS;
+#endif
     }
 
     auto impl = std::make_unique<Image::Impl>();
@@ -215,8 +235,27 @@ Result<std::shared_ptr<Image>> MakeImage(const std::shared_ptr<Backend::Impl>& b
                   ((plume_desc.flags & ::plume::RenderTextureFlag::RENDER_TARGET) ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : 0) |
                   ((plume_desc.flags & ::plume::RenderTextureFlag::STORAGE) ? VK_IMAGE_USAGE_STORAGE_BIT : 0);
     impl->owner = std::this_thread::get_id();
+#ifdef C4U_D3D12_RHI
+    if (backend.d3d12 && (desc.shadow_source || stored == Format::D16Unorm || stored == Format::D32Float)) {
+        const auto typed = plume_desc.format;
+        if (desc.shadow_source) plume_desc.format = ::plume::RenderFormat::R8G8B8A8_TYPELESS;
+        else if (stored == Format::D16Unorm) plume_desc.format = ::plume::RenderFormat::R16_TYPELESS;
+        else plume_desc.format = ::plume::RenderFormat::R32_TYPELESS;
+        auto texture = backend.device_owner->createTexture(plume_desc);
+        if (texture) static_cast<::plume::D3D12Texture*>(texture.get())->desc.format = typed;
+        impl->texture = std::move(texture);
+    } else
+#endif
     impl->texture = backend.device_owner->createTexture(plume_desc);
-    if (impl->texture == nullptr || impl->vulkan()->vk == VK_NULL_HANDLE || impl->vulkan()->imageView == VK_NULL_HANDLE) {
+    bool made = false;
+    if (impl->texture != nullptr) {
+#ifdef C4U_D3D12_RHI
+        if (backend.d3d12) made = static_cast<::plume::D3D12Texture*>(impl->texture.get())->d3d != nullptr;
+        else
+#endif
+        made = impl->vulkan()->vk != VK_NULL_HANDLE && impl->vulkan()->imageView != VK_NULL_HANDLE;
+    }
+    if (!made) {
         return Error{where + fmt::format("the device could not make a {}x{} image of format {}", desc.width, desc.height,
                                          static_cast<int>(stored))};
     }
@@ -229,6 +268,9 @@ Result<std::shared_ptr<Image>> MakeImage(const std::shared_ptr<Backend::Impl>& b
 Image::Impl::~Impl() {
     if (backend == nullptr) return;
     targets::EraseFramebuffers(*backend, id);
+#ifdef C4U_D3D12_RHI
+    if (external_d3d12) external_d3d12->Release();
+#endif
     for (VkImageView view : views) {
         if (view != VK_NULL_HANDLE) vkDestroyImageView(backend->device->vk, view, nullptr);
     }
@@ -300,13 +342,64 @@ Result<std::shared_ptr<Sampler>> Backend::CreateSampler(const SamplerDesc& desc)
     auto impl = std::make_unique<Sampler::Impl>();
     impl->backend = impl_;
     impl->sampler = impl_->device_owner->createSampler(plume_desc);
-    if (impl->sampler == nullptr || impl->vulkan()->vk == VK_NULL_HANDLE) {
+    bool made = impl->sampler != nullptr;
+#ifdef C4U_D3D12_RHI
+    if (!impl_->d3d12)
+#endif
+    made = made && impl->vulkan()->vk != VK_NULL_HANDLE;
+    if (!made) {
         return Error{"CreateSampler: the device refused the sampler"};
     }
     return std::make_shared<Sampler>(std::move(impl));
 }
 
 // ---- Vulkan access --------------------------------------------------------------------------------
+
+#ifdef C4U_D3D12_RHI
+ID3D12Resource* d3d12::NativeImage(const Image& image) {
+    auto& impl = image.impl();
+    return impl.backend->d3d12 ? static_cast<::plume::D3D12Texture*>(impl.texture.get())->d3d : nullptr;
+}
+
+namespace {
+Result<std::shared_ptr<Image>> WrapD3D12Rgba8(Backend& backend, ID3D12Resource* resource, bool back_buffer) {
+    auto backend_ptr = backend.impl().shared_from_this();
+    if (!resource || !backend_ptr->d3d12) return Error{"external D3D12 image requires a D3D12 backend and resource"};
+    const auto native = resource->GetDesc();
+    if (native.Format != DXGI_FORMAT_R8G8B8A8_UNORM || native.MipLevels != 1 || native.DepthOrArraySize != 1 ||
+        native.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || native.SampleDesc.Count != 1) {
+        return Error{"unsupported external D3D12 image format"};
+    }
+    auto impl = std::make_unique<Image::Impl>();
+    impl->backend = std::move(backend_ptr);
+    impl->id = Data(*impl->backend).next_image_id.fetch_add(1);
+    impl->width = static_cast<u32>(native.Width);
+    impl->height = native.Height;
+    impl->format = Format::Rgba8Unorm;
+    impl->wrapped = true;
+    impl->owner = std::this_thread::get_id();
+    impl->plume_flags = back_buffer ? ::plume::RenderTextureFlag::RENDER_TARGET : ::plume::RenderTextureFlag::NONE;
+    auto texture = std::make_unique<::plume::D3D12Texture>();
+    texture->device = impl->backend->d3d12->device;
+    resource->AddRef();
+    impl->external_d3d12 = resource;
+    texture->d3d = resource;
+    texture->layout = back_buffer ? ::plume::RenderTextureLayout::PRESENT : ::plume::RenderTextureLayout::GENERAL;
+    texture->desc = ::plume::RenderTextureDesc::Texture2D(impl->width, impl->height, 1,
+                                                        core::ToPlumeFormat(impl->format), impl->plume_flags);
+    impl->texture = std::move(texture);
+    return std::make_shared<Image>(std::move(impl));
+}
+} // namespace
+
+Result<std::shared_ptr<Image>> d3d12::WrapBackBuffer(Backend& backend, ID3D12Resource* resource) {
+    return WrapD3D12Rgba8(backend, resource, true);
+}
+
+Result<std::shared_ptr<Image>> d3d12::WrapComputeOutput(Backend& backend, ID3D12Resource* resource) {
+    return WrapD3D12Rgba8(backend, resource, false);
+}
+#endif
 
 VkImage NativeImage(const Image& image) {
     return image.impl().vulkan()->vk;

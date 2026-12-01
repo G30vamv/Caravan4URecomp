@@ -17,6 +17,7 @@ inline DeviceProfile ProfileOf(const rhi::Capabilities& caps) {
     profile.logic_op = caps.logic_op;
     profile.custom_border_color = caps.custom_border_color;
     profile.interlock = caps.interlock;
+    profile.shadow_rgba8_uint = caps.shadow_rgba8_uint;
     profile.geometry_shader = caps.geometry_shader;
     profile.has_blend_minmax_factor = false;
     return profile;

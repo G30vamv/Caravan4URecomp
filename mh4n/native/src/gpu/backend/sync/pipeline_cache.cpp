@@ -47,6 +47,7 @@ std::string sync::CheckPipelineCacheBlob(std::span<const u8> blob, u32 vendor_id
 
 bool Backend::LoadPipelineCache(std::span<const u8> blob) {
     Backend::Impl& backend = impl();
+    if (!backend.device) return false;
     VkPhysicalDeviceProperties properties{};
     vkGetPhysicalDeviceProperties(backend.physical_device, &properties);
     const std::string error = sync::CheckPipelineCacheBlob(blob, properties.vendorID, properties.deviceID,
@@ -65,6 +66,7 @@ bool Backend::LoadPipelineCache(std::span<const u8> blob) {
 
 std::vector<u8> Backend::SavePipelineCache() {
     Backend::Impl& backend = impl();
+    if (!backend.device) return {};
     std::lock_guard lock(SyncState(backend).cache_mutex);
     std::vector<u8> blob;
     if (!backend.device->savePipelineCache(blob)) {

@@ -425,6 +425,7 @@ struct DeviceProfile {
     bool logic_op = false;             // hardware logic ops (with blending off)
     bool custom_border_color = false;  // samplers with any border colour
     bool interlock = false;            // fragment shader pixel interlock (the shadow write)
+    bool shadow_rgba8_uint = false;    // packed across four integer view channels
     bool geometry_shader = false;      // the fix-up stage can be a geometry shader
     // False on every device with the vendored backend: Vulkan's MIN and MAX ignore the blend factors,
     // the PICA's do not (design 5.3).

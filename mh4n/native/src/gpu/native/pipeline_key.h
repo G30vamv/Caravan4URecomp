@@ -164,6 +164,7 @@ struct PipelineKey {
     // come from ChooseFormat when the pipeline is built. Undefined: none.
     rhi::Format color_format = rhi::Format::Undefined;
     rhi::Format depth_format = rhi::Format::Undefined;
+    u16 stencil_masks = 0xffff;  // read mask in the low byte, write mask in the high byte
 
     u64 Hash() const {
         u64 h = HashCombine(0x504B4559ull, static_cast<u64>(pass), static_cast<u64>(vertex.kind), vertex.program);
@@ -178,13 +179,14 @@ struct PipelineKey {
         h = HashCombine(h, static_cast<u64>(fixup), static_cast<u64>(fragment.kind), static_cast<u64>(fragment.uber));
         h = HashCombine(h, fragment.kind == FragmentKind::Specialised ? fragment::HashKey(fragment.key) : 0);
         h = HashFixedFunctionState(h, state);
+        if (stencil_masks != 0xffff) h = HashCombine(h, stencil_masks);
         return HashCombine(h, static_cast<u64>(topology), static_cast<u64>(color_format), static_cast<u64>(depth_format));
     }
 
     bool operator==(const PipelineKey& o) const {
         return pass == o.pass && vertex == o.vertex && fixup == o.fixup && fragment == o.fragment &&
                SameFixedFunctionState(state, o.state) && topology == o.topology && color_format == o.color_format &&
-               depth_format == o.depth_format;
+               depth_format == o.depth_format && stencil_masks == o.stencil_masks;
     }
 
     // The pipeline that draws this key while its own is not ready (and every draw under force_ubershader): the

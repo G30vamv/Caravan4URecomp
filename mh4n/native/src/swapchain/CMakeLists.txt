@@ -30,3 +30,15 @@ mh4n_module(
 )
 # The headers are included as "swapchain/<name>.h".
 target_include_directories(mh4n_swapchain PUBLIC "${MH4N_SRC_DIR}")
+
+if (WIN32 AND EXISTS "${MH4N_SWAPCHAIN_PLATFORM_HEADER}")
+    target_sources(mh4n_swapchain PRIVATE dxgi_swapchain.cpp)
+    target_link_libraries(mh4n_swapchain PRIVATE dxgi)
+endif()
+
+if (WIN32 AND C4U_FIDELITYFX_INCLUDE_DIR AND EXISTS "${MH4N_SWAPCHAIN_PLATFORM_HEADER}")
+    target_sources(mh4n_swapchain PRIVATE fsr_frame_generation.cpp fsr_frame_generation_d3d12.cpp)
+    target_include_directories(mh4n_swapchain SYSTEM PRIVATE "${C4U_FIDELITYFX_INCLUDE_DIR}")
+    target_compile_definitions(mh4n_swapchain PUBLIC C4U_FIDELITYFX_EXPERIMENT)
+    target_link_libraries(mh4n_swapchain PRIVATE d3d12)
+endif()

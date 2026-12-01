@@ -60,6 +60,7 @@ struct VertexStageOutputs {
         u8 component = 0;
     };
     std::vector<Semantic> semantic_map;
+    bool flip_clip_y = false;
 };
 
 // lighting/ (N2-09) registers the generator: SPIR-V of the fixed geometry shader (triangles in, triangle strip out)
@@ -117,6 +118,7 @@ struct DrawDesc {
     const fragment::FragmentKey* fragment = nullptr;
     fragment::Needs needs;
     rhi::FixedFunctionState state;
+    u16 stencil_masks = 0xffff;
     rhi::Topology topology = rhi::Topology::TriangleList;
     rhi::Format color_format = rhi::Format::Undefined;  // logical PICA formats
     rhi::Format depth_format = rhi::Format::Undefined;

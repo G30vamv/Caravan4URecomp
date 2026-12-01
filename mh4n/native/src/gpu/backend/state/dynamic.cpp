@@ -3,18 +3,36 @@
 // another pipeline. Vulkan wants each set once per command buffer before the first draw that uses it; the core sets
 // no defaults, so the caller does (rhi.h, the comment on FixedFunctionState).
 #include "gpu/backend/core/impl.h"
+#ifdef C4U_D3D12_RHI
+#include "gpu/backend/core/d3d12_backend.h"
+#endif
 
 namespace mh4n::gpu::rhi {
 
 void Recorder::SetBlendConstants(const std::array<float, 4>& rgba) {
+#ifdef C4U_D3D12_RHI
+    if (impl_->backend->d3d12) {
+        static_cast<::plume::D3D12CommandList*>(impl_->list.get())->d3d->OMSetBlendFactor(rgba.data());
+        return;
+    }
+#endif
     impl_->vulkan_list()->setBlendConstants(rgba.data());
 }
 
 void Recorder::SetStencilReference(u32 reference) {
+#ifdef C4U_D3D12_RHI
+    if (impl_->backend->d3d12) {
+        static_cast<::plume::D3D12CommandList*>(impl_->list.get())->d3d->OMSetStencilRef(reference);
+        return;
+    }
+#endif
     impl_->vulkan_list()->setStencilReference(reference);
 }
 
 void Recorder::SetStencilMasks(u32 compare_mask, u32 write_mask) {
+#ifdef C4U_D3D12_RHI
+    if (impl_->backend->d3d12) return;  // selected in the PSO
+#endif
     impl_->vulkan_list()->setStencilCompareMask(compare_mask);
     impl_->vulkan_list()->setStencilWriteMask(write_mask);
 }

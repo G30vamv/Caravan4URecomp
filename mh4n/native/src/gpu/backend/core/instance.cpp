@@ -50,10 +50,10 @@ std::string DescribeInstanceFailure(const std::string& failure) {
 } // namespace
 
 Instance::Impl::~Impl() {
-    if (messenger != VK_NULL_HANDLE && vkDestroyDebugUtilsMessengerEXT != nullptr && interface != nullptr) {
+    if (messenger != VK_NULL_HANDLE && vkDestroyDebugUtilsMessengerEXT != nullptr && render_interface != nullptr) {
         vkDestroyDebugUtilsMessengerEXT(vulkan()->instance, messenger, nullptr);
     }
-    interface.reset();
+    render_interface.reset();
 }
 
 Instance::Instance(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
@@ -75,7 +75,7 @@ Result<std::shared_ptr<Instance>> CreateInstance(const InstanceOptions& options)
     // Vulkan through the host's loader when it gave one (driver_hooks.h), else the system's. With the host's, an
     // instance that can't be made or lists no GPU is made again with the system's: a broken driver of a player's
     // doesn't stop the game.
-    std::unique_ptr<::plume::RenderInterface> interface;
+    std::unique_ptr<::plume::RenderInterface> render_interface;
     const PFN_vkGetInstanceProcAddr host = core::HostLoader();
     if (host != nullptr) {
         std::string why;
@@ -83,13 +83,13 @@ Result<std::shared_ptr<Instance>> CreateInstance(const InstanceOptions& options)
             why = "its loader has no vkCreateInstance";
         } else {
             plume_options.getInstanceProcAddr = host;
-            interface = ::plume::CreateVulkanInterface(plume_options);
-            if (interface == nullptr) {
+            render_interface = ::plume::CreateVulkanInterface(plume_options);
+            if (render_interface == nullptr) {
                 why = failure.empty() ? std::string("the instance could not be made") : DescribeInstanceFailure(failure);
             } else {
                 u32 gpus = 0;
                 const VkResult listed = vkEnumeratePhysicalDevices(
-                    static_cast<::plume::VulkanInterface*>(interface.get())->instance, &gpus, nullptr);
+                    static_cast<::plume::VulkanInterface*>(render_interface.get())->instance, &gpus, nullptr);
                 if (listed != VK_SUCCESS || gpus == 0) {
                     why = fmt::format("the instance lists no GPU (vkEnumeratePhysicalDevices {})", static_cast<int>(listed));
                 }
@@ -99,22 +99,22 @@ Result<std::shared_ptr<Instance>> CreateInstance(const InstanceOptions& options)
             MH4N_LOG(Info, "RHI", "rhi: Vulkan loaded through the host's driver");
         } else {
             MH4N_LOG(Warning, "RHI", "rhi: the host's Vulkan driver failed ({}): the system's instead", why);
-            interface.reset();
+            render_interface.reset();
             core::HostLoaderFailed(why);
             failure.clear();
             plume_options.getInstanceProcAddr = nullptr;
         }
     }
-    if (interface == nullptr) {
-        interface = ::plume::CreateVulkanInterface(plume_options);
+    if (render_interface == nullptr) {
+        render_interface = ::plume::CreateVulkanInterface(plume_options);
     }
-    if (interface == nullptr) {
+    if (render_interface == nullptr) {
         return Error{fmt::format("cannot make a Vulkan instance: {}",
                                  failure.empty() ? std::string("unknown failure") : DescribeInstanceFailure(failure))};
     }
 
     auto impl = std::make_unique<Instance::Impl>();
-    impl->interface = std::move(interface);
+    impl->render_interface = std::move(render_interface);
     impl->enabled_extensions = impl->vulkan()->enabledExtensionNames;
     std::sort(impl->enabled_extensions.begin(), impl->enabled_extensions.end());
 

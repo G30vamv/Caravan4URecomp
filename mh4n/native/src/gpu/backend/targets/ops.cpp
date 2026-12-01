@@ -8,6 +8,9 @@
 
 #include "gpu/backend/targets/impl.h"
 #include "gpu/backend/targets/upload.h"
+#ifdef C4U_D3D12_RHI
+#include "gpu/backend/d3d12_access.h"
+#endif
 
 namespace mh4n::gpu::rhi {
 
@@ -58,6 +61,12 @@ void Recorder::CopyImage(const Image& src, Image& dst, std::span<const ImageCopy
         Transition(r, s, RenderTextureLayout::COPY_SOURCE);
         Transition(r, d, RenderTextureLayout::COPY_DEST);
     }
+#ifdef C4U_D3D12_RHI
+    if (r.backend->d3d12) {
+        MH4N_ASSERT(CopyD3D12Images(r, s, d, regions), "D3D12 image copy failed");
+        return;
+    }
+#endif
     std::vector<VkImageCopy> copies;
     for (const ImageCopyRegion& region : regions) {
         CheckMip(s, region.src_mip, region.src_layer);
@@ -81,6 +90,12 @@ void Recorder::CopyImage(const Image& src, Image& dst, std::span<const ImageCopy
 
 void Recorder::CopyImages(std::span<const ImageCopyJob> jobs) {
     Impl& r = *impl_;
+#ifdef C4U_D3D12_RHI
+    if (r.backend->d3d12) {
+        for (const auto& job : jobs) CopyImage(*job.src, *job.dst, job.regions);
+        return;
+    }
+#endif
     Settle(r);
     std::vector<Image::Impl*> images;
     for (const ImageCopyJob& job : jobs) {
@@ -165,6 +180,13 @@ void Recorder::ClearImage(Image& image, const ClearValue& value, u32 mip_level, 
     Settle(r);
     Acquire(r, img);
     CheckMip(img, mip_level, layer);
+#ifdef C4U_D3D12_RHI
+    if (r.backend->d3d12) {
+        Transition(r, img, IsDepth(img) ? RenderTextureLayout::DEPTH_WRITE : RenderTextureLayout::COLOR_WRITE);
+        MH4N_ASSERT(ClearD3D12Image(r, img, value, mip_level, layer), "D3D12 image clear failed");
+        return;
+    }
+#endif
     Transition(r, img, RenderTextureLayout::COPY_DEST);
     VkImageSubresourceRange range = {AspectOf(img), mip_level, 1, layer, 1};
     VkCommandBuffer commands = r.vulkan_list()->vk;
@@ -190,6 +212,15 @@ void Recorder::CopyBufferToImage(const Buffer& src, Image& dst, std::span<const 
     Acquire(r, img);
     RHI_TARGETS_REQUIRE(HasUsage(src.Usage(), BufferUsage::Transfer), "CopyBufferToImage needs a buffer with Transfer usage");
     Transition(r, img, RenderTextureLayout::COPY_DEST);
+#ifdef C4U_D3D12_RHI
+    if (r.backend->d3d12) {
+        for (const auto& region : regions) {
+            CheckMip(img, region.mip_level, region.layer);
+            MH4N_ASSERT(CopyD3D12ColorBufferImage(r, src, img, region, true), "D3D12 image upload failed");
+        }
+        return;
+    }
+#endif
     std::vector<VkBufferImageCopy> copies;
     for (const BufferImageRegion& region : regions) {
         CheckMip(img, region.mip_level, region.layer);
@@ -214,6 +245,17 @@ void Recorder::CopyImageToBuffer(const Image& src, Buffer& dst, std::span<const 
     Acquire(r, img);
     RHI_TARGETS_REQUIRE(HasUsage(dst.Usage(), BufferUsage::Transfer) && dst.GetHeap() != Heap::Upload,
                         "CopyImageToBuffer needs a Transfer buffer that is not in the Upload heap");
+#ifdef C4U_D3D12_RHI
+    if (r.backend->d3d12) {
+        Transition(r, img, RenderTextureLayout::COPY_SOURCE);
+        for (const auto& region : regions) {
+            CheckMip(img, region.mip_level, region.layer);
+            MH4N_ASSERT(CopyD3D12ColorBufferImage(r, dst, img, region, false), "D3D12 image readback failed");
+        }
+        Transition(r, img, RenderTextureLayout::GENERAL);
+        return;
+    }
+#endif
     if (!keep_general) Transition(r, img, RenderTextureLayout::COPY_SOURCE);
     std::vector<VkBufferImageCopy> copies;
     for (const BufferImageRegion& region : regions) {
@@ -259,10 +301,10 @@ void ClearAttachments(Recorder::Impl& r, const TargetPass& pass, const TargetPas
     if (pass.color != nullptr && desc.color_load == LoadOp::Clear) {
         ::plume::RenderColor color;
         for (int i = 0; i < 4; ++i) color.rgba[i] = desc.clear_color[i];
-        r.vulkan_list()->clearColor(0, color, &rect, 1);
+        r.list->clearColor(0, color, &rect, 1);
     }
     if (pass.depth != nullptr && desc.depth_load == LoadOp::Clear) {
-        r.vulkan_list()->clearDepthStencil(true, HasStencil(*pass.depth), desc.clear_depth, desc.clear_stencil, &rect, 1);
+        r.list->clearDepthStencil(true, HasStencil(*pass.depth), desc.clear_depth, desc.clear_stencil, &rect, 1);
     }
 }
 
@@ -308,25 +350,41 @@ void Recorder::BeginTargetPass(const TargetPassDesc& desc) {
     pass.framebuffer = GetFramebuffer(*r.backend, color, depth);
     MH4N_ASSERT(pass.framebuffer != nullptr, "the framebuffer of a pass could not be made");
     // The attachments' layouts for the pass: colour stays in GENERAL (patch 04), depth is in plume's attachment layout.
-    if (color != nullptr) Transition(r, *color, RenderTextureLayout::GENERAL);
+    const auto color_layout =
+#ifdef C4U_D3D12_RHI
+        r.backend->d3d12 ? RenderTextureLayout::COLOR_WRITE :
+#endif
+        RenderTextureLayout::GENERAL;
+    if (color != nullptr) Transition(r, *color, color_layout);
     if (depth != nullptr) Transition(r, *depth, RenderTextureLayout::DEPTH_WRITE);
-    r.vulkan_list()->setFramebuffer(pass.framebuffer);
+    r.list->setFramebuffer(pass.framebuffer);
+#ifdef C4U_D3D12_RHI
+    if (!r.backend->d3d12)
+#endif
+    {
     // the render area (plume patch 15): a tile-based GPU loads and stores the attachments only there
     r.vulkan_list()->renderArea = VkRect2D{{pass.area.x, pass.area.y}, {pass.area.width, pass.area.height}};
     // the colour not loaded but cleared (plume patch 20): the pass's first draw writes all of the render area
     r.vulkan_list()->pendingColorClear = color != nullptr && desc.color_load == LoadOp::DontCare;
+    }
     const ::plume::RenderViewport viewport(static_cast<float>(pass.area.x), static_cast<float>(pass.area.y),
                                            static_cast<float>(pass.area.width), static_cast<float>(pass.area.height));
     const ::plume::RenderRect scissor(pass.area.x, pass.area.y, pass.area.x + static_cast<s32>(pass.area.width),
                                       pass.area.y + static_cast<s32>(pass.area.height));
-    r.vulkan_list()->setViewports(&viewport, 1);
-    r.vulkan_list()->setScissors(&scissor, 1);
+    r.list->setViewports(&viewport, 1);
+    r.list->setScissors(&scissor, 1);
     r.viewport_known = r.scissor_known = false;  // (Recorder::SetViewport and SetScissor set them again)
     r.in_pass = true;
     data.pass_open = true;
     data.pass = pass;
     if (color != nullptr) { color->open_pass_in = &r; color->dirty = true; }
     if (depth != nullptr) { depth->open_pass_in = &r; depth->dirty = true; }
+#ifdef C4U_D3D12_RHI
+    if (r.backend->d3d12) {
+        ClearAttachments(r, pass, desc);
+        return;
+    }
+#endif
     if (depth != nullptr && desc.depth_load == LoadOp::Clear) {
         // A new pass's depth clear over its render area is its load op (plume patch 17): the old depth is neither read
         // nor cleared by a draw. The pass begins now, as the clear command would begin it.
@@ -340,6 +398,29 @@ void Recorder::BeginTargetPass(const TargetPassDesc& desc) {
         return;
     }
     ClearAttachments(r, pass, desc);
+}
+
+void Recorder::ClearColorRects(std::span<const Rect> rectangles, const std::array<float, 4>& rgba) {
+    if (rectangles.empty()) return;
+    auto& data = Data(*impl_);
+    RHI_TARGETS_REQUIRE(impl_->in_pass && data.pass_open && data.pass.color, "rectangle clear needs an open color pass");
+    thread_local std::vector<::plume::RenderRect> clipped;
+    clipped.clear();
+    for (const auto& rect : rectangles) {
+        clipped.emplace_back(rect.x, rect.y, rect.x + static_cast<s32>(rect.width), rect.y + static_cast<s32>(rect.height));
+    }
+    ::plume::RenderColor color;
+    std::copy(rgba.begin(), rgba.end(), color.rgba);
+#ifdef C4U_D3D12_RHI
+    if (impl_->backend->d3d12) {
+        // NVIDIA's D3D12 driver faults (__fastfail 0xC0000409) in ClearRenderTargetView on multi-rect batches.
+        for (const auto& rect : clipped) {
+            impl_->list->clearColor(0, color, &rect, 1);
+        }
+        return;
+    }
+#endif
+    impl_->list->clearColor(0, color, clipped.data(), static_cast<u32>(clipped.size()));
 }
 
 // ---- The feedback copy ----------------------------------------------------------------------------
@@ -368,6 +449,35 @@ Image& Recorder::FeedbackCopy(Image& target) {
         t.feedback_twin = *made;
     }
     Image::Impl& w = t.feedback_twin->impl();
+#ifdef C4U_D3D12_RHI
+    if (r.backend->d3d12) {
+        std::vector<ImageCopyRegion> copies;
+        for (u32 mip = 0; mip < t.mip_levels; ++mip) {
+            for (u32 layer = 0; layer < t.layers; ++layer) {
+                ImageCopyRegion copy{};
+                copy.src_mip = copy.dst_mip = mip;
+                copy.src_layer = copy.dst_layer = layer;
+                copy.width = std::max(t.width >> mip, 1u);
+                copy.height = std::max(t.height >> mip, 1u);
+                copies.push_back(copy);
+            }
+        }
+        CopyImage(target, *t.feedback_twin, copies);
+        if (resume) {
+            if (resumed.color) Transition(r, *resumed.color, RenderTextureLayout::COLOR_WRITE);
+            if (resumed.depth) Transition(r, *resumed.depth, RenderTextureLayout::DEPTH_WRITE);
+            r.list->setFramebuffer(resumed.framebuffer);
+            r.in_pass = data.pass_open = true;
+            data.pass = resumed;
+            for (auto* attachment : {resumed.color, resumed.depth}) {
+                if (!attachment) continue;
+                attachment->open_pass_in = &r;
+                attachment->dirty = true;
+            }
+        }
+        return *t.feedback_twin;
+    }
+#endif
     Acquire(r, w);
     Transition(r, t, RenderTextureLayout::COPY_SOURCE);
     Transition(r, w, RenderTextureLayout::COPY_DEST);
@@ -398,6 +508,26 @@ Image& Recorder::FeedbackCopy(Image& target) {
 }
 
 // ---- Presentation ---------------------------------------------------------------------------------
+
+#ifdef C4U_D3D12_RHI
+void d3d12::PrepareComputeInput(Recorder& recorder, Image& image) {
+    auto& r = recorder.impl();
+    auto& img = image.impl();
+    Settle(r);
+    Acquire(r, img);
+    const ::plume::RenderTextureBarrier barrier(img.texture.get(), RenderTextureLayout::SHADER_READ);
+    r.list->barriers(::plume::RenderBarrierStage::COMPUTE, nullptr, 0, &barrier, 1);
+    // A later graphics sample must promote this compute-only read access to all shader stages.
+    static_cast<::plume::D3D12Texture*>(img.texture.get())->layout = RenderTextureLayout::UNKNOWN;
+    img.dirty = false;
+}
+
+void d3d12::MarkComputeOutputCommon(Image& image) {
+    auto& img = image.impl();
+    static_cast<::plume::D3D12Texture*>(img.texture.get())->layout = RenderTextureLayout::GENERAL;
+    img.dirty = false;
+}
+#endif
 
 void Recorder::PrepareForPresent(Image& image) {
     Impl& r = *impl_;

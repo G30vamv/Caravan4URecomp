@@ -197,7 +197,8 @@ struct LightSrc {
         e.Line("layout(set = {}, binding = {}) uniform {};", set::kTextures, binding, declaration);
     }
     if (e.pass() == ShaderPass::ShadowWrite) {
-        e.Line("layout(set = {}, binding = {}, r32ui) uniform uimage2D shadow_buffer;", set::kShadow, binding::kShadowOut);
+        e.Line("layout(set = {}, binding = {}, {}) uniform uimage2D shadow_buffer;", set::kShadow, binding::kShadowOut,
+               e.profile().shadow_rgba8_uint ? "rgba8ui" : "r32ui");
     }
 
     for (std::string_view type : {"float", "vec2", "vec3", "vec4"}) {

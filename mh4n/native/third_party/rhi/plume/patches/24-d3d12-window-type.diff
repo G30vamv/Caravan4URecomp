@@ -1,0 +1,26 @@
+Keep the Win32 window type for Plume's D3D12 backend while the Vulkan backend uses external surfaces.
+--- a/plume_render_interface_types.h
++++ b/plume_render_interface_types.h
+@@ -20,8 +20,11 @@
+ #define PLUME_SDL_VULKAN_ENABLED
+ #endif
+ 
+ #if defined(PLUME_EXTERNAL_SURFACE_ONLY)
+ // mh4n: no window-system header; surfaces come from the caller as a VkSurfaceKHR (patch 08).
++#if defined(C4U_D3D12_RHI) && defined(_WIN32)
++struct HWND__;
++#endif
+ #elif defined(_WIN32)
+ #include <Windows.h>
+ #elif defined(__ANDROID__)
+@@ -42,7 +45,9 @@
+ #endif
+ 
+ namespace plume {
+-#if defined(PLUME_EXTERNAL_SURFACE_ONLY)
++#if defined(PLUME_EXTERNAL_SURFACE_ONLY) && defined(C4U_D3D12_RHI) && defined(_WIN32)
++    using RenderWindow = ::HWND__*;
++#elif defined(PLUME_EXTERNAL_SURFACE_ONLY)
+     // mh4n: plume's own window surfaces are compiled out (patch 08), so there is no window type.
+     struct RenderWindow {
+         bool operator==(const struct RenderWindow &) const { return true; }

@@ -448,6 +448,7 @@ rhi::Result<std::shared_ptr<rhi::Pipeline>> PipelineBuilder::Build(const Pipelin
         outputs.program = key.vertex.program;
         outputs.num_outputs = translated->num_outputs;
         outputs.output_map = translated->output_map;
+        outputs.flip_clip_y = backend_->Caps().geometry_flips_clip_y;
         for (const shader::SemanticSlot& slot : translated->semantic_map) {
             outputs.semantic_map.push_back({slot.attribute, slot.component});
         }
