@@ -25,6 +25,7 @@
 #include "mh4n/log.h"
 #include "mh4n/options.h"
 #include "mh4n/registry.h"
+#include "services/nwm/local_play.h"
 
 extern "C" {
 #include "recomp.h"
@@ -46,13 +47,6 @@ namespace mh4n::platform {
 namespace {
 
 constexpr const char* kLog = "Platform";
-
-// a console's address, for the log
-std::string ConsoleText(const std::array<std::uint8_t, 6>& mac) {
-    char text[18];
-    std::snprintf(text, sizeof text, "%02X:%02X:%02X:%02X:%02X:%02X", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
-    return text;
-}
 
 MH4N_OPTION("runner", "--set", "MS|fN:KEY=VALUE",
             "at that game time (ms) or game frame (fN), change one of the hooks' options that can change "
@@ -214,32 +208,17 @@ NativePlatform::NativePlatform(Runtime& runtime, std::string user_dir,
         Registry()[&runtime_] = this;
     }
     wifi_listener_ = rooms::Default().AddWifiListener([this](const rooms::WifiPacket& packet) {
-        // "ESKP", version 1, flags (1: asks to end the wait)
-        if (static_cast<std::uint8_t>(packet.type) != 0x4d || packet.data.size() < 9 ||
-            std::memcmp(packet.data.data(), "ESKP", 4) != 0 || packet.data[4] != 1) {
+        if (static_cast<u8>(packet.type) != 0x4d || packet.data.size() != 29 ||
+            std::memcmp(packet.data.data(), "ESKP", 4) != 0 || packet.data[4] != 2) {
             return;
         }
-        const bool vote = (packet.data[8] & 1) != 0;
-        const auto now = std::chrono::steady_clock::now();
-        std::string news;  // (only what changes is logged: these arrive several times a second)
-        {
-            std::lock_guard lock(mutex_);
-            const bool known = peers_.count(packet.transmitter) != 0;
-            Peer& peer = peers_[packet.transmitter];
-            if (!known) {
-                news = vote ? "heard for the first time, asking to end the wait" : "heard for the first time";
-            } else if (peer.vote != vote) {
-                news = vote ? "now asks to end the wait" : "no longer asks to end the wait";
-            } else if (now - peer.heard >= std::chrono::seconds(3)) {
-                news = "heard again after " +
-                       std::to_string(std::chrono::duration_cast<std::chrono::seconds>(now - peer.heard).count()) + " s of silence";
-            }
-            peer.heard = now;
-            peer.vote = vote;
-        }
-        if (!news.empty()) {
-            MH4N_LOG(Info, kLog, "end skip: port console {} {}", ConsoleText(packet.transmitter), news);
-        }
+        const auto read = [&](std::size_t offset) {
+            u64 word = 0;
+            for (unsigned i = 0; i < 8; ++i) word |= static_cast<u64>(packet.data[offset + i]) << (8 * i);
+            return word;
+        };
+        const std::lock_guard lock(mutex_);
+        peers_[packet.transmitter] = {read(5), read(13), read(21), std::chrono::steady_clock::now()};
     });
     presence_ = std::thread([this] {
         while (!stop_presence_.load()) {
@@ -366,78 +345,101 @@ void NativePlatform::InstallNetSync(Port::NetSyncMode mode, double slack_ms, std
 }
 
 void NativePlatform::SendEndSkipPresence() {
-    bool vote;
+    EndVote vote;
     {
         std::lock_guard lock(mutex_);
-        vote = end_skip_vote_ || std::chrono::steady_clock::now() < vote_linger_;
+        if (end_skip_vote_ || std::chrono::steady_clock::now() < vote_linger_) vote = end_skip_;
     }
     rooms::WifiPacket packet;
     packet.type = static_cast<rooms::WifiPacket::Type>(0x4d);
     packet.destination = rooms::kBroadcastMac;
-    packet.data = {'E', 'S', 'K', 'P', 1, 0, 0, 0, static_cast<std::uint8_t>(vote ? 1 : 0)};
-    rooms::Default().SendWifi(std::move(packet));  // (false out of a room: nothing to tell)
+    packet.data = {'E', 'S', 'K', 'P', 2};
+    for (const u64 word : {vote.token, vote.ready, vote.commit}) {
+        for (unsigned i = 0; i < 8; ++i) packet.data.push_back(static_cast<u8>(word >> (8 * i)));
+    }
+    auto& room = rooms::Default();
+    room.SendWifi(packet);
+    // v1 peers must still see us. They will leave the original timer alone in a mixed group.
+    packet.data = {'E', 'S', 'K', 'P', 1, 0, 0, 0, 0};
+    room.SendWifi(std::move(packet));
 }
 
 void NativePlatform::VoteEndSkip(bool vote) {
-    std::string news;
+    const LocalPlayGroup group = vote ? GetLocalPlayGroup(runtime_) : LocalPlayGroup{};
+    static std::atomic<u64> next_token{
+        static_cast<u64>(std::chrono::steady_clock::now().time_since_epoch().count()) | 1u};
     {
         std::lock_guard lock(mutex_);
-        if (end_skip_vote_ != vote) {
-            end_skip_logged_.clear();
-            news = vote ? "this player asks to end the wait" : "this player's request ended";
-            const auto now = std::chrono::steady_clock::now();
-            for (const auto& [mac, peer] : peers_) {
-                news += "; " + ConsoleText(mac) + (peer.vote ? " asking" : " not asking") + ", heard " +
-                        std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(now - peer.heard).count()) + " ms ago";
-            }
-            if (peers_.empty()) {
-                news += "; no other port console was ever heard";
-            }
-        }
-        if (end_skip_vote_ && !vote) {  // (the wait ends the moment the last console asks: the others must still hear)
-            vote_linger_ = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-        }
+        if (end_skip_vote_ == vote) return;
         end_skip_vote_ = vote;
+        end_skip_logged_.clear();
+        if (vote) {
+            end_skip_ = {next_token.fetch_add(1, std::memory_order_relaxed)};
+            end_skip_group_ready_ = group.ready;
+            end_skip_host_ = group.host;
+            end_skip_players_ = group.players;
+            vote_linger_ = {};
+        } else if (end_skip_.commit != 0) {
+            vote_linger_ = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        } else {
+            end_skip_ = {};
+        }
     }
-    if (!news.empty()) {
-        MH4N_LOG(Info, kLog, "end skip: {}", news);
-    }
-    SendEndSkipPresence();  // (at once: the presence thread only tells it a few times a second)
+    SendEndSkipPresence();
 }
 
 bool NativePlatform::EndSkipAgreed() {
-    // This console's say-so is everyone's when no other port console is heard; otherwise every one heard in the
-    // last 3 s (a console that is gone is not waited for) must ask too.
-    std::string answer;
-    bool agreed = true;
+    const LocalPlayGroup group = GetLocalPlayGroup(runtime_);
+    std::string_view status;
+    bool send = false;
+    bool agreed = false;
     {
         std::lock_guard lock(mutex_);
-        if (!end_skip_vote_) {
-            return false;
-        }
-        const auto now = std::chrono::steady_clock::now();
-        std::string pending;
-        int heard = 0, silent = 0;
-        for (const auto& [mac, peer] : peers_) {
-            if (now - peer.heard >= std::chrono::seconds(3)) {
-                ++silent;
-                continue;
+        if (!end_skip_vote_) return false;
+        if (!end_skip_group_ready_ || !group.ready || group.host != end_skip_host_ ||
+            group.players != end_skip_players_) {
+            status = "Local Play group changed or is incomplete; letting the countdown run";
+        } else if (group.players.size() <= 1) {
+            return true;
+        } else {
+            const auto now = std::chrono::steady_clock::now();
+            u64 round = 14695981039346656037ull;
+            for (const auto& mac : group.players) {
+                const auto peer = peers_.find(mac);
+                const u64 token = mac == group.self ? end_skip_.token :
+                    peer != peers_.end() && now - peer->second.heard < std::chrono::seconds(3) ? peer->second.token : 0;
+                if (token == 0) {
+                    round = 0;
+                    break;
+                }
+                for (const u8 byte : mac) round = (round ^ byte) * 1099511628211ull;
+                round = (round ^ token) * 1099511628211ull;
             }
-            ++heard;
-            if (!peer.vote) {
-                pending += " " + ConsoleText(mac);
+            if (end_skip_.ready != round) {
+                end_skip_.ready = round;
+                send = true;
+            }
+            if (round == 0) {
+                status = "waiting for all Local Play votes";
+            } else if (group.self == group.host) {
+                agreed = std::all_of(group.players.begin(), group.players.end(), [&](const auto& mac) {
+                    return mac == group.self || peers_.at(mac).ready == round;
+                });
+                if (agreed) {
+                    end_skip_.commit = round;
+                    send = true;
+                }
+                status = agreed ? "host committed the Local Play vote" : "waiting for Local Play acknowledgments";
+            } else {
+                agreed = peers_.at(group.host).commit == round;
+                status = agreed ? "host confirmed the Local Play vote" : "waiting for the Local Play host";
             }
         }
-        agreed = pending.empty();
-        answer = !agreed ? "waiting for" + pending
-                         : "agreed: " + std::to_string(heard) + " other port console(s) heard in the last 3 s, all asking; " +
-                               std::to_string(silent) + " silent for longer and not counted";
-        if (answer == end_skip_logged_) {
-            return agreed;
-        }
-        end_skip_logged_ = answer;
+        if (status == end_skip_logged_) status = {};
+        else end_skip_logged_ = status;
     }
-    MH4N_LOG(Info, kLog, "end skip: {}", answer);
+    if (send) SendEndSkipPresence();
+    if (!status.empty()) MH4N_LOG(Info, kLog, "end skip: {}", status);
     return agreed;
 }
 

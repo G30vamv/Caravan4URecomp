@@ -155,6 +155,23 @@ TEST_CASE("input_live: states set between two frame changes are seen only from t
     CHECK(source.Sample(kStart + 81).buttons == kPadY);
 }
 
+TEST_CASE("input_live: a shell filter can reserve a trigger without eating other input") {
+    LiveInput source(nullptr, kStart);
+    source.SetFilter([](InputState state) {
+        state.zl = false;
+        return state;
+    });
+    InputState state{};
+    state.buttons = kPadA;
+    state.zl = state.zr = true;
+    source.Set(state);
+    source.OnFrame(1, kStart);
+    const auto filtered = source.Sample(kStart);
+    CHECK_FALSE(filtered.zl);
+    CHECK(filtered.zr);
+    CHECK(filtered.buttons == kPadA);
+}
+
 TEST_CASE("input_live: --input-latch none shows a change at once") {
     LiveInput source(nullptr, kStart, Latch::None);
     source.Set(Buttons(kPadA));

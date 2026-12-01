@@ -103,6 +103,7 @@ public:
     void InstallNetSync(Port::NetSyncMode mode, double slack_ms, std::vector<std::string>& log) override;
     void VoteEndSkip(bool vote) override;
     bool EndSkipAgreed() override;
+    unsigned EndSkipGraceUnits() override { return end_skip_players_.size() > 1 ? 120u : 0u; }
 
     // ---- what the renderer (N2b) reads -----------------------------------------------------------
     std::uint32_t TopScreenRows() const;      // 0 until the hooks set it
@@ -131,20 +132,23 @@ private:
     Port::ScreenOverlay overlay_;
     std::uint64_t layout_refreshes_ = 0;
     double refresh_hz_ = 0.0;
-    bool end_skip_vote_ = false;
-    std::chrono::steady_clock::time_point vote_linger_{};  // a withdrawn vote is still told until then
-
-    // The vote to end the wait after a quest, shared with the other port consoles of the room: each tells the room,
-    // several times a second and in a frame no 3DS uses (type 0x4d, magic "ESKP"), that it is a port console and
-    // whether its player asks. The wait ends when this console and every port console heard in the last
-    // few seconds ask; consoles that are not this port cannot vote and are not counted.
-    struct Peer {
+    // ESKP v2 uses the actual Local Play group. Each vote has a token, and the host
+    // commits only after everyone acknowledges the same collection of tokens.
+    struct EndVote {
+        u64 token = 0;
+        u64 ready = 0;
+        u64 commit = 0;
         std::chrono::steady_clock::time_point heard{};
-        bool vote = false;
     };
     void SendEndSkipPresence();
-    std::map<std::array<std::uint8_t, 6>, Peer> peers_;
-    std::string end_skip_logged_;  // the last answer of EndSkipAgreed that was logged, while this player asks
+    bool end_skip_vote_ = false;
+    bool end_skip_group_ready_ = false;
+    std::array<u8, 6> end_skip_host_{};
+    std::vector<std::array<u8, 6>> end_skip_players_;
+    EndVote end_skip_;
+    std::chrono::steady_clock::time_point vote_linger_{};
+    std::map<std::array<u8, 6>, EndVote> peers_;
+    std::string end_skip_logged_;
     std::uint64_t wifi_listener_ = 0;
     std::atomic<bool> stop_presence_{false};
     std::thread presence_;

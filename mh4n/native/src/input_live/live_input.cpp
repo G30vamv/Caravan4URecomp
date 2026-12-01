@@ -92,8 +92,12 @@ void LiveInput::SetTouch(std::optional<TouchPoint> touch) {
 }
 
 InputState LiveInput::Snapshot() const {
-    std::lock_guard lock(mutex_);
-    return pending_;
+    InputState state;
+    {
+        std::lock_guard lock(mutex_);
+        state = pending_;
+    }
+    return filter_ != nullptr ? filter_(state) : state;
 }
 
 Stamp LiveInput::StampAt(u64 tick) const {

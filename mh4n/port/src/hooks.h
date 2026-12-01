@@ -50,6 +50,12 @@ std::string SkipButton();
 /// "ZL+ZR", ...), or "" when none.
 std::string SkipEndButtons();
 
+/// The quest timer is running and the end-wait shortcut can be used.
+bool EndSkipAvailable();
+bool EndSkipAccepted();
+/// Buttons reserved from the game's Circle Pad Pro while voting (bit 0 ZL, bit 1 ZR).
+unsigned EndSkipTriggerMask();
+
 /// How much of the hold of those buttons is done, 0..1 (1 once the player has asked).
 float EndSkipHold();
 

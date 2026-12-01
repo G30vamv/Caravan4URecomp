@@ -59,6 +59,8 @@ public:
     // ---- the scheduler thread ----------------------------------------------------------------------
 
     InputState Sample(u64 tick) override;
+    // An optional frontend transform, set on the scheduler thread before input is sampled.
+    void SetFilter(InputState (*filter)(InputState)) { filter_ = filter; }
     // The frame counter changed (Runtime::OnFrame calls it; tests call it by hand).
     void OnFrame(u32 frame, u64 tick);
 
@@ -77,6 +79,7 @@ private:
     Runtime* runtime_;
     u64 start_tick_;
     Latch latch_;
+    InputState (*filter_)(InputState) = nullptr;
 
     mutable std::mutex mutex_;
     InputState pending_;  // what Set and SetTouch made; the only thing two threads share

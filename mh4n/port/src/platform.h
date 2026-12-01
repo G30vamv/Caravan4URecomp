@@ -150,6 +150,7 @@ public:
     /// (true with no room, no peers, or peers that can't vote).
     virtual void VoteEndSkip(bool vote) = 0;
     virtual bool EndSkipAgreed() = 0;
+    virtual unsigned EndSkipGraceUnits() { return 0; }
 };
 
 /// The Azahar build's implementation (platform_azahar.cpp), which uses Azahar's single

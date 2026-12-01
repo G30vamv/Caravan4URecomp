@@ -1121,6 +1121,7 @@ constexpr int HUD_CLOCK = 0, HUD_BARS = 1, HUD_SHARPNESS = 2, HUD_PARTY = 3, HUD
 // -1 the left side, 1 the right (hud_edges), 0 where the game puts it in its 400 pixels: the map and the target camera,
 // as before they were parts (at the right edge they would be under the touch controls' right thumb)
 constexpr int HUD_SIDE[HUD_PART_COUNT] = {-1, -1, -1, -1, 0, 0, 1};
+constexpr u32 FRENZY_GAUGE = 0xEE8CA3BF;
 struct HudObject {
     u32 hash;
     int part;
@@ -1150,7 +1151,8 @@ constexpr HudObject HUD_OBJECTS[] = {
     {0x18AFCC8C, HUD_ITEMS, 269, 179, 389, 192},
     {0xD329C787, HUD_ITEMS, 331, 210, 351, 228},  // (the selected item's count, drawn while it has one)
     // (from the layouts, above: the other weapons' gauges at the sharpness, the Frenzy at the bars, a bowgun's ammo)
-    {0x8D5C9685, HUD_BARS, 0, 0, 0, 0},       // ui202_virus (the Frenzy virus, at the bars' left end)
+    {0x8D5C9685, HUD_BARS, 0, 0, 0, 0},       // ui202_virus, the small icons beside the bars
+    {FRENZY_GAUGE, HUD_BARS, 0, 0, 0, 0},     // ui204_virus, the separate Frenzy gauge
     {0x74EDBE16, HUD_SHARPNESS, 0, 0, 0, 0},  // ui202_kireaji_down (the sharpness going down)
     {0x836F2760, HUD_SHARPNESS, 0, 0, 0, 0},  // ui202_mushi (the insect glaive's extracts)
     {0x33733FB2, HUD_SHARPNESS, 0, 0, 0, 0},  // ui202_slash_axe (the switch axe's gauge)
@@ -1196,6 +1198,10 @@ constexpr HudObject HUD_OBJECTS[] = {
 };
 constexpr int HUD_OBJECT_COUNT = static_cast<int>(std::size(HUD_OBJECTS));
 constexpr int HUD_MAP_AREA = 15;  // (HUD_OBJECTS' index of the area objects)
+
+float HudPartScale(int part) {
+    return std::clamp(options.hud_scale * (options.hud_parts ? options.hud_part_scale[part] : 100.0f) / 10000.0f, 0.4f, 1.0f);
+}
 
 /// The layout's name hash: the CRC-32 of the name without its final inversion (makeNameKey 0x005ed628).
 u32 LayoutNameHash(std::string_view name) {
@@ -1266,7 +1272,7 @@ void LayoutObjectConstants(RCtx* ctx, RFunc original) {
         const int index = HudObjectOf(hash);
         if (index >= 0) {
             const int part = HUD_OBJECTS[index].part;
-            const float s = std::clamp(options.hud_scale * (options.hud_parts ? options.hud_part_scale[part] : 100.0f) / 10000.0f, 0.4f, 1.0f);
+            const float s = HudPartScale(part);
             if (s < 0.999f) {
                 const float width = rows != 0 ? static_cast<float>(rows) : static_cast<float>(TOP_ROWS);
                 const float half = (options.hud_edges ? width : static_cast<float>(TOP_ROWS)) / 2.0f;
@@ -1316,13 +1322,17 @@ void LayoutObjectConstants(RCtx* ctx, RFunc original) {
     // the part at its side's edge of a wider picture, and where the player put it (pixels right and down; layout x
     // grows to the left, y up)
     const int part = HUD_OBJECTS[object_index].part;
-    const float dx = HUD_SIDE[part] * (rows != 0 ? (static_cast<float>(rows) - TOP_ROWS) / 2.0f : 0.0f) +
-                     options.hud_dx[part];
+    float dx = HUD_SIDE[part] * (rows != 0 ? (static_cast<float>(rows) - TOP_ROWS) / 2.0f : 0.0f) +
+               options.hud_dx[part];
     float dy = options.hud_dy[part];
+    if (hash == FRENZY_GAUGE && (HudPartScale(HUD_PARTY) < 0.999f || HudPartScale(HUD_BARS) < 0.999f)) {
+        // Its stock y=45–58 crosses the scaled names. Put the whole gauge just past their right edge.
+        const float party_right = (94.0f + options.hud_dx[HUD_PARTY]) * HudPartScale(HUD_PARTY);
+        dx += std::max(0.0f, party_right / HudPartScale(HUD_BARS) - options.hud_dx[HUD_BARS]);
+    }
     if (part == HUD_MAP) {  // (the monster's life plate and the damage meter sit over its top: it goes down under them)
         const float bottom = MonsterHp::PanelBottom().load(std::memory_order_relaxed);
-        const float scale = std::clamp(options.hud_scale * (options.hud_parts ? options.hud_part_scale[part] : 100.0f) / 10000.0f,
-                                       0.4f, 1.0f);
+        const float scale = HudPartScale(part);
         const float drop = MonsterHp::MapDrop(bottom, scale);
         dy += drop;
         static float logged = 0.0f;
@@ -1456,9 +1466,23 @@ u32 skip_polls = 0;                      // isTapped asked about the button whil
 double end_hold_since = 0;               // emulated seconds when the hold began, 0 while not held
 std::atomic<float> end_hold_fraction{0}; // EndSkipHold(): 0..1 of the hold, 1 once asked
 std::atomic<bool> end_requested{false};  // EndSkipRequested(): this player asked
-bool end_cut = false;                    // the wait was cut this quest
+std::atomic<bool> end_waiting{false};    // the quest's countdown is actually running
+std::atomic<bool> end_cut{false};        // the wait was cut this quest
+unsigned end_blocked_triggers = 0;      // don't send a held trigger to chat on the frame the wait ends
+u32 end_wait_quest = 0;
 void UpdateSkip(RCtx* ctx);
 double EmulatedSeconds();
+
+void ResetEndSkip() {
+    end_waiting.store(false, std::memory_order_relaxed);
+    end_hold_since = 0;
+    end_hold_fraction.store(0.0f, std::memory_order_relaxed);
+    if (end_requested.exchange(false)) {
+        P().VoteEndSkip(false);
+    }
+    end_cut = false;
+    end_wait_quest = 0;
+}
 
 /// The hit index that is the button `panel` on the touch screen now, or -1. processTouch
 /// turns a hit index into a slot through the mode's table (0x00df5410) and the slot into
@@ -1593,14 +1617,19 @@ void MhPadUpdate(RCtx* ctx, RFunc original) {
     }
     original(ctx);
     PACE_MARK(kPadRead, rd32(ctx, pad + SPAD_HELD));  // (the pacing trace: the frame that reads a press)
+    UpdateSkip(ctx);
     // (the app's ZL and ZR too: the game has them only through the Circle Pad Pro, with its option on)
     const u32 held = rd32(ctx, pad + SPAD_HELD) | host_triggers.load(std::memory_order_relaxed);
-    if (options.kick_button && (held & options.kick_button)) {
+    const u32 combo = options.skip_end_buttons;
+    const bool waiting = end_waiting.load(std::memory_order_relaxed);
+    const u32 reserved = (waiting ? combo : 0u) | (end_blocked_triggers << 10);
+    const u32 action_held = held & ~reserved;
+    if (options.kick_button && (action_held & options.kick_button)) {
         wr32(ctx, pad + SMHPAD_INJECTED, rd32(ctx, pad + SMHPAD_INJECTED) | ACTION_KICK);
     }
     if (options.target_button) {
         // a press, not a hold: one request per press, as one tap
-        const u32 now = held & options.target_button;
+        const u32 now = action_held & options.target_button;
         if (now && !target_held) {
             wr8(ctx, QUEST_HUD + HUD_TARGET_REQUEST, 1);
         }
@@ -1611,13 +1640,11 @@ void MhPadUpdate(RCtx* ctx, RFunc original) {
     }
     ItemBarHold(ctx);
     QolPadStep(ctx, pad);
-    LockShotStep(ctx, held);
-    UpdateSkip(ctx);
+    LockShotStep(ctx, action_held);
     const bool offered = skip_offered.load(std::memory_order_relaxed);
     // the end of the wait: the combo held for skip_end_hold seconds, once per quest
-    const u32 combo = options.skip_end_buttons;
     const bool combo_held = combo && (held & combo) == combo;
-    if (offered && combo_held && !end_requested.load(std::memory_order_relaxed)) {
+    if (waiting && combo_held && !end_requested.load(std::memory_order_relaxed)) {
         const double now = EmulatedSeconds();
         if (end_hold_since == 0) {
             end_hold_since = now;
@@ -1639,7 +1666,7 @@ void MhPadUpdate(RCtx* ctx, RFunc original) {
     // the touch screen's Skip: a press while it is offered, one tap per press; not while the
     // rest of the combo is held (a combo that includes this button is the end, not the skip)
     const u32 rest = combo & ~options.skip_button;
-    const bool rest_held = rest && (held & rest) == rest;
+    const bool rest_held = waiting && rest && (held & rest) == rest;
     const bool skip_now = (options.skip_button && (held & options.skip_button)) || host_skip.load(std::memory_order_relaxed);
     // (in the village, out of a quest, with its touch screen showing, the touch screen's button 9 is the game's menu, not a Skip: no tap)
     const bool village_idle = !offered && OneScreen::MapTapAvailable() && PanelIndex(ctx, options.skip_panel_scene) < 0;  // (a scene's own Skip button, 11, is a real skip)
@@ -1673,16 +1700,28 @@ void MhPadUpdate(RCtx* ctx, RFunc original) {
 void QuestPlaying(RCtx* ctx, RFunc original) {
     const u32 quest = ctx->r[0];
     const u32 state = ctx->r[1];
-    if (end_requested.load(std::memory_order_relaxed) && !end_cut && P().EndSkipAgreed()) {
-        const std::int32_t left = static_cast<std::int32_t>(rd32(ctx, quest + AQUEST_WAIT_LEFT));
-        if (rd8(ctx, state + QUEST_STATE_PHASE) == QUEST_PHASE_WAITING &&
-            rd32(ctx, quest + AQUEST_END_STAGE) == 0 && left > 0) {
-            wr32(ctx, quest + AQUEST_WAIT_LEFT, 0);
-            end_cut = true;
-            LogInfo("skip: everyone asked; the wait ended with {} units left", left);
+    const auto left = static_cast<std::int32_t>(rd32(ctx, quest + AQUEST_WAIT_LEFT));
+    const bool waiting = rd8(ctx, state + QUEST_STATE_PHASE) == QUEST_PHASE_WAITING &&
+                         rd32(ctx, quest + AQUEST_END_STAGE) == 0 && left > 0;
+    if (end_wait_quest != (waiting ? quest : 0u)) {
+        ResetEndSkip();
+        end_wait_quest = waiting ? quest : 0;
+        end_waiting.store(waiting, std::memory_order_relaxed);
+    }
+    if (waiting && end_requested.load(std::memory_order_relaxed) && !end_cut && P().EndSkipAgreed()) {
+        const auto grace = P().EndSkipGraceUnits();
+        if (static_cast<u32>(left) > grace) {
+            wr32(ctx, quest + AQUEST_WAIT_LEFT, grace);
         }
+        end_cut = true;
+        LogInfo("skip: everyone asked; wait had {} units left, using at most {}", left, grace);
     }
     original(ctx);
+    if (waiting && (rd8(ctx, state + QUEST_STATE_PHASE) != QUEST_PHASE_WAITING ||
+                    rd32(ctx, quest + AQUEST_END_STAGE) != 0 ||
+                    static_cast<std::int32_t>(rd32(ctx, quest + AQUEST_WAIT_LEFT)) <= 0)) {
+        ResetEndSkip();
+    }
 }
 
 // ── Quest start (docs/research/system-services.md, "A loading race at the start of a
@@ -1842,12 +1881,9 @@ void UpdateSkip(RCtx* ctx) {
         }
         skip_tap = 0;
         skip_tap_direct = false;
-        end_hold_since = 0;
-        end_hold_fraction.store(0.0f, std::memory_order_relaxed);
-        if (end_requested.exchange(false)) {
-            P().VoteEndSkip(false);
-        }
-        end_cut = false;
+    }
+    if (!complete && status != 4 && end_wait_quest != 0) {
+        ResetEndSkip();
     }
 }
 
@@ -3363,12 +3399,28 @@ bool MonsterParts(RCtx* ctx, u32 info, MonsterHp::Parts* out) {
     for (u32 i = 0; i < MonsterHp::PART_COUNT; ++i) {
         MonsterHp::Part& p = (*out)[i];
         const u32 state = info + INFO_PARTS + 6 * i;
+        p.flinches = rd8(ctx, state);
         p.broken = rd8(ctx, state + 1);
         p.flinch_left = static_cast<std::int16_t>(rd16(ctx, state + 2));
         p.break_left = static_cast<std::int16_t>(rd16(ctx, state + 4));
         p.flinch_full = full(rd16(ctx, flinches + 10 * i));
         p.breaks = static_cast<std::uint8_t>(std::min<u32>(rd16(ctx, breaks + 10 * i + 2), 15));
         p.break_full = p.breaks == 0 ? 0 : full(static_cast<std::int16_t>(rd16(ctx, breaks + 10 * i + 6)));
+    }
+    // The enemy model's visibility table also records wounds triggered by staggers.
+    // Unlike severing damage, these use the first byte of each live zone record.
+    const u32 visibility = rd32(ctx, row + 0x80);
+    if (DataPointer(visibility)) {
+        for (u32 i = 0; i < 128; ++i) {
+            const u32 record = visibility + 16 * i;
+            if (rd32(ctx, record) == 0xffffffffu) break;
+            const u32 zone = rd32(ctx, record + 8);
+            const u32 threshold = rd32(ctx, record + 12);
+            if (rd16(ctx, record + 4) == 6 && rd16(ctx, record + 6) <= 1 &&
+                zone < MonsterHp::PART_COUNT && threshold >= 1 && threshold <= 14) {
+                (*out)[zone].flinch_breaks |= static_cast<u16>(1u << threshold);
+            }
+        }
     }
     return true;
 }
@@ -3377,7 +3429,7 @@ bool MonsterParts(RCtx* ctx, u32 info, MonsterHp::Parts* out) {
 void LogParts(u32 monster, u32 kind, const MonsterHp::Parts& parts) {
     struct Seen {
         u32 monster, kind;
-        std::array<std::uint8_t, MonsterHp::PART_COUNT> broken;
+        std::array<int, MonsterHp::PART_COUNT> broken;
     };
     static std::vector<Seen> seen;
     static int lines = 0;
@@ -3389,14 +3441,16 @@ void LogParts(u32 monster, u32 kind, const MonsterHp::Parts& parts) {
         std::string text;
         for (int i = 0; i < MonsterHp::PART_COUNT; ++i) {
             const MonsterHp::Part& p = parts[i];
-            text += fmt::format(" [{}: flinch {}/{}, break {}/{}, broken {}/{}]", i, p.flinch_left, p.flinch_full, p.break_left,
-                                p.break_full, p.broken, p.breaks);
+            const auto count = MonsterHp::CountPartBreaks(p);
+            text += fmt::format(" [{}: flinch {}/{}, break {}/{}, thresholds {:#x}, broken {}/{}]", i,
+                                p.flinch_left, p.flinch_full, p.break_left, p.break_full, p.flinch_breaks,
+                                count.done, count.total);
         }
         LogInfo("parts: monster {} at {:08X}:{}", kind, monster, text);
         ++lines;
         Seen s{monster, kind, {}};
         for (int i = 0; i < MonsterHp::PART_COUNT; ++i) {
-            s.broken[i] = parts[i].broken;
+            s.broken[i] = MonsterHp::CountPartBreaks(parts[i]).done;
         }
         if (seen.size() < 200) {
             seen.push_back(s);
@@ -3404,11 +3458,12 @@ void LogParts(u32 monster, u32 kind, const MonsterHp::Parts& parts) {
         return;
     }
     for (int i = 0; i < MonsterHp::PART_COUNT; ++i) {
-        if (parts[i].broken > known->broken[i]) {
-            LogInfo("parts: monster {} at {:08X}: zone {} broken, {} of {}", kind, monster, i, parts[i].broken, parts[i].breaks);
+        const auto count = MonsterHp::CountPartBreaks(parts[i]);
+        if (count.done > known->broken[i]) {
+            LogInfo("parts: monster {} at {:08X}: zone {} broken, {} of {}", kind, monster, i, count.done, count.total);
             ++lines;
         }
-        known->broken[i] = parts[i].broken;
+        known->broken[i] = count.done;
     }
 }
 
@@ -4155,10 +4210,8 @@ std::vector<std::string> Install(const RCodeInfo& info) {
     skip_held = skip_tap_direct = skip_tap_seen = skip_complete = false;
     skip_tap = 0;
     skip_polls = 0;
-    end_hold_since = 0;
-    end_hold_fraction = 0.0f;
-    end_requested = false;
-    end_cut = false;
+    ResetEndSkip();
+    end_blocked_triggers = 0;
     last_panel_touch = 0xFFFFFFFF;
     quest_panels_ran = false;
     quest_map_slot = -1;
@@ -4373,7 +4426,26 @@ bool MapTapAvailable() {
 }
 
 void SetHostTriggers(bool zl, bool zr) {
-    host_triggers.store((zl ? PadBit("ZL") : 0u) | (zr ? PadBit("ZR") : 0u), std::memory_order_relaxed);
+    host_triggers.store((zl ? 0x400u : 0u) | (zr ? 0x800u : 0u), std::memory_order_relaxed);
+}
+
+bool EndSkipAvailable() {
+    return end_waiting.load(std::memory_order_relaxed);
+}
+
+bool EndSkipAccepted() {
+    return end_cut.load(std::memory_order_relaxed);
+}
+
+unsigned EndSkipTriggerMask() {
+    const unsigned held = host_triggers.load(std::memory_order_relaxed) >> 10;
+    end_blocked_triggers &= held;
+    if (EndSkipAvailable()) {
+        const unsigned reserved = (options.skip_end_buttons >> 10) & 3u;
+        end_blocked_triggers |= reserved & held;
+        return reserved;
+    }
+    return end_blocked_triggers;
 }
 
 void SetLockOn(bool on) {

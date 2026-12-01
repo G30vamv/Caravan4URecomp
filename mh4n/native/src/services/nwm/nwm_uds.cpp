@@ -74,6 +74,8 @@
 //    client joins later, the page gets the room's at the next frame (the port's app does the same, SetConsoleMac).
 //  - The deprecated commands read the first 0x3C bytes of the network information as Azahar does; the rest of the
 //    structure is zero (Azahar leaves it uninitialised).
+#include "local_play.h"
+
 #include <algorithm>
 #include <array>
 #include <cstddef>
@@ -1818,5 +1820,32 @@ void StartNwm(Runtime& rt) {
 MH4N_REGISTER(BootStep, "services.ipc.nwm", BootStep{Phase::Services, StartNwm});
 
 }  // namespace
+
+LocalPlayGroup GetLocalPlayGroup(Runtime& runtime) {
+    LocalPlayGroup group;
+    auto* manager = FindServiceManager(runtime);
+    const auto* client = &rooms::Default();
+    const auto self = client->RoomMac();
+    if (!manager || !self) return group;
+    const auto state = manager->Context().State<UdsState>("nwm::UDS");
+    const UdsState& s = *state;
+    const bool host = Is(s, NetworkStatus::ConnectedAsHost);
+    const bool guest = Is(s, NetworkStatus::ConnectedAsClient);
+    group.ready = !Is(s, NetworkStatus::Connecting) && !Is(s, NetworkStatus::ConnectedAsSpectator);
+    if (!host && !guest) return group;
+
+    group.self = *self;
+    group.host = host ? *self : s.network_info.HostMac();
+    group.players.push_back(group.host);
+    for (const auto& [mac, node] : s.node_map) {
+        if (node.connected && !node.spec && mac != group.host) group.players.push_back(mac);
+    }
+    if (guest && std::find(group.players.begin(), group.players.end(), *self) == group.players.end()) {
+        group.players.push_back(*self);
+    }
+    std::sort(group.players.begin(), group.players.end());
+    group.ready = group.host != rooms::MacAddress{} && group.players.size() == s.connection_status.total_nodes;
+    return group;
+}
 
 }  // namespace mh4n

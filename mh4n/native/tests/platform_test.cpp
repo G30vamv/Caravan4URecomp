@@ -493,6 +493,53 @@ TEST_CASE("platform: network sync is local only and the end-skip vote is always 
     CHECK_FALSE(p.EndSkipAgreed());
 }
 
+TEST_CASE("platform: the quest wait can be skipped on consecutive quests without changing scene skip") {
+    HookRun run({"--set", "0:kick=ZL", "--set", "0:target=ZR"});
+    auto& memory = run.f.runtime->Memory();
+    REQUIRE(IsSuccess(memory.Map(0x00fb6000, 0xa000, MemPerm::ReadWrite, MemState::Private)));
+    REQUIRE(IsSuccess(memory.Map(0x00df5000, 0x1000, MemPerm::ReadWrite, MemState::Private)));
+    constexpr u32 holder = kGamePagesBase, quest = holder + 0xb000, state = quest + 0x100, pad = state + 0x100;
+    REQUIRE(memory.Write<u32>(0x00fbeffc, holder));
+    REQUIRE(memory.Write<u8>(holder + 0xad24, 3));
+    const auto update_pad = [&] {
+        run.ctx.r[0] = pad;
+        run.hooks.at(0x00694c98)(&run.ctx, OriginalStub);
+    };
+    const auto update_quest = [&] {
+        run.ctx.r[0] = quest;
+        run.ctx.r[1] = state;
+        run.hooks.at(0x0065c18c)(&run.ctx, OriginalStub);
+    };
+
+    Port::Hooks::SetHostTriggers(false, true);
+    update_pad();
+    CHECK(run.f.Logged("skip pressed"));  // ZR still taps the cutscene's Skip
+    CHECK_FALSE(Port::Hooks::EndSkipAvailable());
+
+    for (u64 attempt = 0; attempt < 2; ++attempt) {
+        run.f.AdvanceTo((attempt * 3 + 1) * kTicksPerSecond);
+        REQUIRE(memory.Write<u8>(state + 0x24, 1));
+        REQUIRE(memory.Write<u32>(quest + 0x3c, 1200));
+        update_quest();
+        CHECK(Port::Hooks::EndSkipAvailable());
+        Port::Hooks::SetHostTriggers(true, true);
+        CHECK(Port::Hooks::EndSkipTriggerMask() == 3);
+        update_pad();
+        run.f.AdvanceTo((attempt * 3 + 2) * kTicksPerSecond + 100000);
+        update_pad();
+        REQUIRE(Port::Hooks::EndSkipRequested());
+        update_quest();
+        CHECK(memory.Read<u32>(quest + 0x3c) == 0u);
+        CHECK_FALSE(Port::Hooks::EndSkipAvailable());
+        CHECK(Port::Hooks::EndSkipTriggerMask() == 3);  // don't leak into the chat on the way out
+        update_pad();
+        CHECK(memory.Read<u32>(pad + 0x3f0) == 0u);    // the held ZL also stays out of the injected kick
+        Port::Hooks::SetHostTriggers(false, false);
+        CHECK(Port::Hooks::EndSkipTriggerMask() == 0);
+        update_pad();
+    }
+}
+
 TEST_CASE("platform: Log goes to the runtime's log, with the Azahar build's category") {
     Fixture f;
     REQUIRE(f.runtime->Prepare(Parse({}), {}));

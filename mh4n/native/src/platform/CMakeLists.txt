@@ -39,6 +39,7 @@ mh4n_module(
     DEPENDS
         mh4n_runtime
         mh4n_cpu
+        mh4n_services_nwm
     THIRD_PARTY
         mh4n_fmt
 )
