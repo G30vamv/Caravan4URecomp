@@ -2,11 +2,11 @@
 
 # Caravan4URecomp
 
-**Monster Hunter 4 Ultimate on Windows, running natively through Vulkan.**
+**Monster Hunter 4 Ultimate on Windows, running natively through Vulkan or DirectX 12.**
 
 [![Latest release](https://img.shields.io/github/v/release/G30vamv/Caravan4URecomp?filter=windows-v*&label=release)](https://github.com/G30vamv/Caravan4URecomp/releases)
 ![Windows 10/11](https://img.shields.io/badge/Windows-10%20%7C%2011-blue)
-![Vulkan](https://img.shields.io/badge/Vulkan-native-red)
+![Vulkan | DirectX 12](https://img.shields.io/badge/Graphics-Vulkan%20%7C%20DX12-red)
 ![License](https://img.shields.io/badge/license-GPL--3.0-green)
 
 Caravan4URecomp is my Windows port of [4u-native](https://github.com/khorne-hub/4u-native) by khorne-hub. It is a **modified
@@ -26,7 +26,7 @@ derived from Azahar.
 
 ## Features
 
-- **Native on Windows, no emulator.** The game's code is recompiled for your PC and drawn with Vulkan, with an internal resolution from 1x to 8x and a frame rate limit of up to 360 fps.
+- **Native on Windows, no emulator.** The game's code is recompiled for your PC and drawn with Vulkan or DirectX 12, with an internal resolution from 1x to 8x, a frame rate limit of up to 360 fps, and optional AMD FSR Frame Generation.
 - **A launcher** with graphics profiles, button mapping, graphics card selection, save management, mods and updates that download only changed files.
 - **Your saves, looked after:** automatic backups, a protection for a save cut short while the game writes it, and importing saves from another folder.
 - **Play on one screen.** The touch screen's menus can go to the top screen, 16:9 fills the window with no black bars, and the world map opens on the main screen with a key or a button.
@@ -56,39 +56,39 @@ I'd rather be upfront about what I have actually tested.
 - A save cut short: I stopped the real game right after it emptied the save file, and the next start put the last finished save back.
 - Importing saves from a folder through the in-game menu, and the offer to use a save that is in the wrong place.
 - Infinite items in real hunts, giving items to the item box and pouch, and sending Palico rewards to the box in one go.
-- Key quest marks and infinite sharpness in solo play, and importing event quests by themselves. I also tested the new launcher with a mouse, Acrylic and 150% Windows scaling.
+- Key quest marks and infinite sharpness in solo play, importing event quests by themselves, and testing the new launcher with a mouse, Acrylic and 150% Windows scaling.
+- DirectX 12 and AMD FSR Frame Generation on my RTX 4070 and integrated AMD Radeon GPU, including VRR/FreeSync pacing, reward screens, and online play.
+- The redesigned in-game F1 menu (with movable hunt panels, searchable item picker, and on-screen keyboard), multi-part monster panel, large-map scaling, frenzy gauge offset, and consecutive solo/online quests with the ZL+ZR end-wait vote and ZR/Tab cutscene skip.
 - I measured the three graphics profiles in the village on an RTX 4070 and an integrated AMD GPU.
 
 **Not tested yet:**
-- The **update button of the launcher** in its window. The update itself (checking, downloading, checking each file and applying) was tested against real releases, without the button and the automatic restart.
-- The vote to end the wait after a quest online: it needs two players with this version.
-- Importing saves exported by Azahar, Citra, JKSM or Checkpoint themselves, and the Windows folder dialog used to choose them (I tested the import with copies of my own save files).
+- Importing standalone save exports from Azahar, Citra, JKSM or Checkpoint, and the Windows folder picker dialog used to choose them (I tested the import with copies of my own save files).
 - A real power cut while saving (I tested it by stopping the program).
-- In a hunt, I still need to check the damage meter and multiplier, monster size, crowns and part breaks, the life bar's size and position, and ammunition given to yourself going straight to the gunner's pouch.
 - The launcher flickering when the game closes is fixed in the code, but I haven't checked it on screen.
-- The launcher on other PCs and on Windows 10, and with other languages than English and Spanish.
-- I tried the USB DualSense with my own controller reader. Other controllers with that reader and the HidHide offer still need checking.
-- The skip button in cutscenes other than the two above, and the mouse as the camera (**F3**, or `mouse_camera = on`).
+- The launcher on other PCs and on Windows 10, and with languages other than English and Spanish.
+- Other controllers with the HID reader besides the USB DualSense, and the HidHide offer.
+- The skip button in cutscenes other than eating and monster kill, and the mouse as the camera (**F3**, or `mouse_camera = on`).
 - Resolutions of 9x and 10x: the picture still comes out black there.
-- More GPUs and drivers, building with MSVC (I build with clang from llvm-mingw), and Windows and Android crossplay.
-- A few moments still stutter a little (the roar of some monsters, and very high frame-rate limits); there is an optional, experimental setting for the stutters while shaders are prepared.
+- More GPUs and drivers (such as Intel UHD with DirectX 12), building with MSVC (I build with clang from llvm-mingw), and Windows and Android crossplay.
+- A few moments still stutter a little while shaders are prepared; there is an optional, experimental setting for shader stutters.
 
 ## Getting it
 
-The releases are on the [Releases](https://github.com/G30vamv/Caravan4URecomp/releases) page; the latest is **0.7.0**, tagged `windows-v0.7.0`. This port has its
+The releases are on the [Releases](https://github.com/G30vamv/Caravan4URecomp/releases) page; the latest is **0.8.0**, tagged `windows-v0.8.0`. This port has its
 own version numbers, following [semantic versioning](https://semver.org) (while the number starts with 0, anything can still
 change), and they are tagged `windows-vX.Y.Z` so they don't mix with the older tags in this repository (`v0.1.0` to `v1.0`),
 which are 4u-native's own. Each download has its SHA-256 next to it. The program is not code-signed, so Windows may show a
 SmartScreen warning: "More info", then "Run anyway". You can also build it yourself (see [Building](#building)).
 
-**Updating from 0.6.0.** Close the game, then use the launcher update or unzip the new version over your installation.
-The 0.7.0 adds game hooks, so **prepare the game again once** when prompted. You can keep your saves and settings.
+**Updating from 0.7.0 (or earlier).** Close the game, then use the launcher update or unzip the new version over your installation.
+0.8.0 uses the same game hooks as 0.7.0, so if you are already on 0.7.0 you keep your prepared game library, saves, and settings as they are.
+If you are updating from 0.6.0 or earlier, **prepare the game again once** when prompted.
 If Windows permissions prevent the 0.6.0 executables from opening, run `icacls "<port folder>" /reset /T /C` in an
 administrator terminal with the path to your installation.
 
 ## What you need
 
-- Windows 10 or 11, 64-bit, and a GPU with Vulkan 1.2 or newer.
+- Windows 10 or 11, 64-bit, and a GPU with Vulkan 1.2 or DirectX 12 support.
 - About 1 GB of free space while the game is prepared (afterwards it takes about 350 MB: the game's code library and the part of the compiler that was downloaded).
 - **Your own decrypted copy of Monster Hunter 4 Ultimate (USA):** the base game and the **v1.3.0 update**.
 
@@ -131,23 +131,23 @@ the bottom screen. A controller works as it is. Every button can be changed in t
 
 ### In-game menu
 
-Press **F1** or **L3 + R3** on a controller. It works with the keyboard, the mouse (click, drag the sliders, wheel,
-right click to go back) and the controller (D-pad or left stick, A and B; LB and RB, or Q and E, change the page). The
-design comes from the menu of my MH3U port, with this game's colours, in the Cinzel font (SIL Open Font License).
+Press **F1** or **L3 + R3** on a controller. It works with the keyboard, the mouse (click, drag sliders, wheel,
+right click to go back) and the controller (D-pad or left stick, A/Cross to confirm, B/Circle to go back, LB/RB to change
+section, LT/RT to change group). The design and the on-screen keyboard come from my MH3U port, with this game's colours,
+in the Cinzel font (SIL Open Font License).
 
 <p align="center">
   <img src="images/menu-graphics.png" alt="The in-game menu: Graphics" width="48%">
   <img src="images/menu-controls.png" alt="The in-game menu: Controls" width="48%">
 </p>
 
-- **Graphics:** fullscreen, VSync, screen layout, widescreen, internal resolution (auto, or 1x to 8x the 3DS's; needs a restart), the game's own graphics effects, field of view, HD texture limit, FPS counter.
-- **Game:** frame rate limit (the game's own, your display's rate, 30, 60, 120, 180, 240, 300, 360 or unlimited) and particle effects.
-- **Audio:** volume.
-- **Controls:** the key and the controller's button that skip a cutscene, and every 3DS button with its key and its controller button. Press Enter on one, then the key or the controller's button or trigger you want (Backspace puts it back). The sticks and F1, F2, F3 and F11 stay as they are.
-- **Saves:** backups of your saves, made by hand or automatically each time the game starts if the saves changed (the newest 5 automatic ones are kept). Enter twice on a backup puts it back the next time the game starts, after a backup of what was there. You can also import saves from a folder and open your saves' folders (see [Your saves](#your-saves)).
-- **Mods:** the built-in mods, comforts and cheats, and your own mods: drop a mod's folder or .zip on the window to install it, turn mods on and off and set their order (they apply the next time the game starts). Mods that change the game's files work; mods that change its code are installed turned off, because the game's library is built without them.
-- **System:** the language of the menu (English or Spanish; "auto" follows Windows), resume and quit.
-- **Online:** nickname, host a room, join with the copied address, public rooms, join by address, leave.
+- **Graphics:** graphics backend (Vulkan or DirectX 12; falls back to Vulkan if D3D12 init fails), AMD FSR Frame Generation, fullscreen, VSync, screen layout, widescreen, internal resolution (auto, or 1x to 8x; needs a restart), frame rate limit (default, display, 30–360 or unlimited), HD textures and size limit, FPS counter, and the game's graphics effects.
+- **Game:** volume, conveniences, key quest marks, and hunting HUD options.
+- **Controls:** button bindings for keyboard and controller, shortcuts (skip cutscene, world map), and trigger hold settings.
+- **Saves:** backups, restore and folder import with explicit confirmations, plus quick shortcuts to your save folders (see [Your saves](#your-saves)).
+- **Mods:** movable life and damage panels, searchable item picker with an on-screen keyboard, cheats, and your own mods (drop a folder or `.zip` on the window to install).
+- **System:** menu language (English or Spanish; "auto" follows Windows), resume, and quit.
+- **Online:** join by copied address, public rooms, manual `HOST:PORT`, or host a room.
 
 The default screen layout is the **popup** one: the top screen fills the window and the touch screen appears over it, only when
 the game is waiting for you there; **F2** shows or hides it by hand, and the menu lets you choose when it shows (auto, always,
@@ -228,8 +228,8 @@ You need CMake, Ninja, [llvm-mingw](https://github.com/mstorsjo/llvm-mingw) (UCR
 PowerShell window:
 
 ```
-powershell -ExecutionPolicy Bypass -File windows\build.ps1 [-Launcher]
-powershell -ExecutionPolicy Bypass -File windows\package.ps1 -Version 0.6.0
+powershell -ExecutionPolicy Bypass -File windows\build.ps1 [-Launcher] [-PlumeD3D12Dir ..\deps\plume-d3d12 -D3D12ShaderSdkDir <VulkanSDK> -FidelityFxSdkDir ..\deps\fidelityfx-1.1.4]
+powershell -ExecutionPolicy Bypass -File windows\package.ps1 -Version 0.8.0
 ```
 
 `build.ps1` downloads SDL3 and builds the program (with `-Launcher` it builds the launcher too); `package.ps1` makes the zip.
@@ -280,7 +280,7 @@ a copy of the game you own.
 
 ## Español
 
-**Monster Hunter 4 Ultimate en Windows, nativo y con Vulkan.**
+**Monster Hunter 4 Ultimate en Windows, nativo y con Vulkan o DirectX 12.**
 
 Caravan4URecomp es mi port para Windows de [4u-native](https://github.com/khorne-hub/4u-native), de khorne-hub. Es una
 **versión modificada**: no es la oficial ni está hecha ni respaldada por khorne-hub. El trabajo difícil (el recompilador,
@@ -290,7 +290,7 @@ alrededor de ese runtime, un launcher y código propio para buena parte de lo qu
 **No incluye el juego.** Necesitas tu propia copia descifrada de Monster Hunter 4 Ultimate (USA) y su update v1.3.0.
 
 **Características:**
-- **Nativo en Windows, sin emulador:** el código del juego se recompila para tu PC y se dibuja con Vulkan, con resolución interna de 1x a 8x y límite de fotogramas de hasta 360.
+- **Nativo en Windows, sin emulador:** el código del juego se recompila para tu PC y se dibuja con Vulkan o DirectX 12, con resolución interna de 1x a 8x, límite de fotogramas de hasta 360 y generación de fotogramas AMD FSR opcional.
 - **Un launcher** con todas las opciones, gestor de mods, tus partidas y sus copias de seguridad, y actualizaciones que bajan solo los archivos que cambian.
 - **Tus partidas, más protegidas:** copias automáticas, protección si el guardado se corta a la mitad e importación de partidas desde otra carpeta.
 - **Jugar con una sola pantalla:** los menús de la táctil pueden ir a la pantalla de arriba, el 16:9 ocupa toda la ventana sin barras negras, y el mapa del mundo se abre en la pantalla principal con una tecla o un botón.
@@ -303,15 +303,15 @@ alrededor de ese runtime, un launcher y código propio para buena parte de lo qu
 
 El historial de cada versión está en la página de [Releases](https://github.com/G30vamv/Caravan4URecomp/releases).
 
-**Estado:** probado en Windows 11 con una RTX 4070: el juego corre, he completado misiones y cacerías, funciona con teclado, ratón y mando (también un DualSense por Bluetooth), entré a una sala pública real de Azahar y jugué Local Play con otra persona. En la aldea con texturas HD a 6x va a unos 90–115 fps. En la 0.6.0 probé además: empezar sin ninguna partida (crear cazador y camarada, guardar y volver a cargar; hasta la 0.5.0 el juego se cerraba al abrir en ese caso), recuperar un guardado cortado, importar partidas desde una carpeta y, en cacerías reales, los objetos infinitos y darse objetos. **Sin probar todavía:** el botón de actualizar del launcher en su ventana (la actualización en sí sí la probé contra releases reales), importar partidas exportadas por Azahar, Citra, JKSM o Checkpoint y el diálogo de carpeta de Windows, un apagón real mientras guarda, en caza el contador y el multiplicador de daño, los últimos cambios de invencible, el tamaño y la posición de la barra del monstruo y que la munición dada vaya directa a la bolsa de artillero, el voto para terminar la espera en línea, el launcher en otros PC y en Windows 10, 9x y 10x (siguen en negro), otras GPU y MSVC. Algunos momentos aún se entrecortan un poco (el rugido de algunos monstruos y los límites de fps muy altos). El parpadeo del launcher al cerrarse el juego está corregido en el código, pero no lo he comprobado en pantalla.
+**Estado:** probado en Windows 11 con una RTX 4070 y una AMD Radeon integrada: el juego corre con Vulkan y DirectX 12 (incluida la generación de fotogramas FSR), he completado misiones y cacerías seguidas en solitario y online (con el voto `ZL+ZR` para acortar la espera y salto de cinemáticas con `ZR` o `Tab`), funciona con teclado, ratón y mando (también un DualSense por Bluetooth e HID USB), entré a una sala pública real de Azahar y jugué Local Play. También comprobé empezar sin ninguna partida, recuperar un guardado cortado, importar partidas desde una carpeta, el nuevo menú F1 (paneles movibles, selector de objetos y teclado en pantalla), el mapa grande, el medidor de cólera, el panel de roturas y los perfiles en la aldea. **Sin probar todavía:** importar exportaciones hechas por Azahar, Citra, JKSM o Checkpoint por separado y el diálogo de carpeta de Windows, un apagón real mientras guarda, otros mandos con el lector HID además del DualSense USB y el aviso de HidHide, el launcher en otros PC y en Windows 10, 9x y 10x (siguen en negro), otras GPU (como Intel UHD con DirectX 12) y MSVC. Algunos momentos aún se entrecortan un poco mientras se preparan shaders; hay un ajuste experimental opcional para reducir esos parones. El parpadeo del launcher al cerrarse el juego está corregido en el código, pero no lo he comprobado en pantalla.
 
-**Novedades de la 0.7.0.** Rediseñé el launcher y añadí perfiles gráficos, mapeo, elección de GPU, gestión de partidas e informes de diagnóstico. Puedes importar solo eventos y DLC. El mapa indica su tecla o botón. El juego puede marcar las misiones clave, mostrar tamaño, corona y roturas del monstruo, conservar el filo y multiplicar solo tus golpes a monstruos grandes. También puedes enviar a caja las recompensas de los camaradas de una vez. Probé el launcher con ratón, Acrylic y escala al 150 %, y medí los perfiles en la aldea con una RTX 4070 y una AMD integrada.
+**Novedades de la 0.8.0.** Añadí el motor gráfico **DirectX 12** (seleccionable en el launcher y en F1, con respaldo automático a Vulkan si falla al iniciar) y la **generación de fotogramas AMD FSR**. Rediseñé por completo el menú en juego (**F1**): agrupa mejor las opciones, mejora la navegación con mando, teclado y ratón, pide confirmación explícita en las acciones sensibles de Partidas, e incorpora paneles de vida y daño movibles, selector de objetos con búsqueda, teclado en pantalla y sonidos de navegación sincronizados con el volumen. Además, refiné el voto de espera `ZL+ZR` para seguir a los jugadores conectados en local play y reservar los gatillos al votar, y corregí el escalado de mapas grandes, el fondo de recompensas en DX12, las placas de partes y la posición del medidor de cólera.
 
 **Tus partidas:** en el menú del juego, **Partidas → Importar partidas de una carpeta** busca los archivos de guardado en la carpeta que elijas, te muestra lo que encuentra y lo aplica al volver a abrir el juego, tras una copia de las tuyas. Una partida de cazador necesita su archivo `system` al lado y reemplaza tus cazadores; las tarjetas y misiones reemplazan las del mismo nombre. Solo se aceptan partidas de la versión USA. Los botones del menú y del launcher abren directamente la carpeta de tus partidas y la de tarjetas y misiones. Si el juego se corta mientras guarda, al volver a abrir se recupera el último guardado terminado. **Mods → Dar objetos** (truco) te pone objetos en el baúl (en una aldea) o en la bolsa (en una misión).
 
-**Para actualizar desde la 0.6.0.** Cierra el juego y usa el actualizador o descomprime la versión nueva sobre la instalación. La 0.7.0 añade puntos de enganche, así que **prepara el juego otra vez** cuando se te pida. Conservas tus partidas y ajustes. Si los permisos de Windows impiden abrir la 0.6.0, ejecuta `icacls "<carpeta del port>" /reset /T /C` en una terminal como administrador, con la ruta de tu instalación.
+**Para actualizar desde la 0.7.0 (o anterior).** Cierra el juego y usa el actualizador o descomprime la versión nueva sobre la instalación. La 0.8.0 usa los mismos puntos de enganche que la 0.7.0, así que si ya estás en la 0.7.0 conservas tu librería preparada, partidas y ajustes sin volver a preparar el juego. Si actualizas desde la 0.6.0 o anterior, **prepara el juego otra vez** cuando se te pida. Si los permisos de Windows impiden abrir la 0.6.0, ejecuta `icacls "<carpeta del port>" /reset /T /C` en una terminal como administrador, con la ruta de tu instalación.
 
-**Cómo se usa:** la última versión es la 0.7.0, en la página de Releases (con su suma SHA-256). Descomprime todo en una carpeta y abre `Caravan4URecomp-Launcher.exe` (o `Caravan4URecomp.exe` directamente). La primera vez que pulses Jugar te pide los dos archivos del juego y construye la librería de código para tu PC. El menú del juego se abre con **F1** o **L3 + R3**. Online usa las mismas salas que Azahar: menú → Online → **Alojar una sala** (copia al portapapeles la dirección con puerto de tu Radmin VPN, Hamachi, ZeroTier o Tailscale, o de tu red local, para mandarla a tus amigos) o **Unirse con la dirección copiada**, salas públicas (el * marca las de MH4U) o una dirección `HOST:PORT`; y luego, en el juego, Gathering Hall → Local Play.
+**Cómo se usa:** la última versión es la 0.8.0, en la página de Releases (con su suma SHA-256). Descomprime todo en una carpeta y abre `Caravan4URecomp-Launcher.exe` (o `Caravan4URecomp.exe` directamente). La primera vez que pulses Jugar te pide los dos archivos del juego y construye la librería de código para tu PC. El menú del juego se abre con **F1** o **L3 + R3**. Online usa las mismas salas que Azahar: menú → Online → **Alojar una sala** (copia al portapapeles la dirección con puerto de tu Radmin VPN, Hamachi, ZeroTier o Tailscale, o de tu red local, para mandarla a tus amigos) o **Unirse con la dirección copiada**, salas públicas (el * marca las de MH4U) o una dirección `HOST:PORT`; y luego, en el juego, Gathering Hall → Local Play.
 
-Para compilarlo: `windows\build.ps1 [-Launcher]` y `windows\package.ps1 -Version 0.7.0` (CMake, Ninja, llvm-mingw y Python). Los créditos y la licencia
+Para compilarlo: `windows\build.ps1 [-Launcher] [-PlumeD3D12Dir ..\deps\plume-d3d12 -D3D12ShaderSdkDir <VulkanSDK> -FidelityFxSdkDir ..\deps\fidelityfx-1.1.4]` y `windows\package.ps1 -Version 0.8.0` (CMake, Ninja, llvm-mingw y Python). Los créditos y la licencia
 están arriba; los términos adicionales de khorne-hub siguen aplicando.

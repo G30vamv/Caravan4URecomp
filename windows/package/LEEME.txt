@@ -26,7 +26,7 @@ Aviso de Windows (SmartScreen): el programa no esta firmado digitalmente (la fir
 protegio su PC": pulsa "Mas informacion" y luego "Ejecutar de todas formas". Puedes comprobar que el zip es el original
 comparando su SHA-256 con el archivo .sha256 publicado junto a la descarga.
 
-Requisitos: Windows 10 u 11 de 64 bits, una GPU con Vulkan 1.2 o mas (casi cualquiera de 2016 en adelante) y unos
+Requisitos: Windows 10 u 11 de 64 bits, una GPU compatible con Vulkan 1.2 o DirectX 12 y unos
 1 GB libres junto al programa mientras se prepara el juego (despues ocupa unos 350 MB: la libreria del juego y el compilador).
 
 Controles (teclado)
@@ -41,9 +41,10 @@ espera algo ahi (seleccion de partida, creacion de personaje, teclado del juego,
 funciona sobre el recuadro. F2 la muestra u oculta a mano; el menu (F1) deja elegir cuando aparece, su tamano y su esquina.
 
 Menu en el juego: F1 (o L3 + R3 a la vez en el mando). Se maneja con teclado, raton (clic, rueda, clic derecho = atras) y mando
-(cruceta o stick izquierdo, A, B; LB y RB o Q y E cambian de pagina). Tiene: Graficos (pantalla completa, VSync, disposicion de pantallas, resolucion interna,
-contador de fps), Juego (limite de fps, fps estables, efectos), Audio (volumen), Online y Sistema (idioma del menu:
-ingles o espanol, "auto" sigue el de Windows).
+(cruceta o stick izquierdo, A/Cruz = confirmar, B/Circulo = atras, LB/RB = seccion, LT/RT = grupo). Agrupa Graficos (motor Vulkan o
+DirectX 12, generacion de fotogramas FSR, pantalla completa, VSync, disposicion de pantallas, resolucion interna, texturas HD,
+contador de fps y efectos), Juego (audio, comodidades, misiones clave y HUD), Controles, En linea, Partidas, Mods (paneles movibles,
+selector de objetos con teclado en pantalla y trucos) y Sistema.
 Online (salas de Azahar, compatibles con Azahar/Citra; todos deben usar MH4U USA v1.3.0): en el menu, Online > Public rooms
 lista las salas publicas; o escribe una direccion HOST:PORT; o aloja tu propia sala (abre el puerto UDP en tu router).
 Despues, en el juego: Gathering Hall > Local Play.
