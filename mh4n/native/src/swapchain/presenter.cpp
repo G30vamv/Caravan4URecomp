@@ -801,6 +801,7 @@ struct Presenter::Impl {
             reset_interpolation = true;
             return;
         }
+        const u64 fg_start_us = NowUs();
         const bool reset = std::exchange(reset_interpolation, false);
         const float elapsed_ms = static_cast<float>(elapsed) / 1000.f;
         PendingRow generated;
@@ -821,6 +822,15 @@ struct Presenter::Impl {
         if (!shown) return;
         WithStats([](Stats& s) { ++s.generated; });
         pending.push_back(std::move(generated));
+        // Space the real frame halfway to the next game frame so both flips do not burst together (avoids VRR/MPO flicker).
+        const u64 target_delay_us = std::min<u64>(static_cast<u64>(frame_interval_us / 2), 20'000);
+        const u64 fg_elapsed_us = NowUs() - fg_start_us;
+        if (target_delay_us > fg_elapsed_us) {
+            std::unique_lock lock(m);
+            cv.wait_for(lock, std::chrono::microseconds(target_delay_us - fg_elapsed_us), [&] {
+                return StopFlag() || minimised || want_w != work.width || want_h != work.height || mailbox.Has();
+            });
+        }
     }
 #endif
 
