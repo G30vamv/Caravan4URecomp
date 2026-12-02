@@ -1215,14 +1215,23 @@ u32 LayoutNameHash(std::string_view name) {
     return crc;
 }
 
-/// The hashes of every area map's objects (sorted): ui<270-299>a<00-12>_l_ and the layers the code image names (area,
-/// area_1 .. area_6, icon, map1, map2, yaji, koware, suuji); the names that don't exist cost nothing.
+/// The hashes of every map's layout layers (sorted): whole-map ui<251-275,300>_l_<layer> and zoomed
+/// ui<270-305>a<00-12>_l_<layer> matching the names in the code image; names that don't exist cost nothing.
 const std::vector<u32>& MapObjectHashes() {
     static const std::vector<u32> hashes = [] {
         std::vector<u32> v;
+        static constexpr const char* whole_layers[] = {"l_area", "l_map", "l_map01", "l_map02", "l_icon"};
+        for (int map = 250; map <= 275; ++map) {
+            for (const char* layer : whole_layers) {
+                v.push_back(LayoutNameHash(fmt::format("ui{}_{}", map, layer)));
+            }
+        }
+        for (const char* layer : whole_layers) {
+            v.push_back(LayoutNameHash(fmt::format("ui300_{}", layer)));
+        }
         static constexpr const char* layers[] = {"area", "area_1", "area_2", "area_3", "area_4", "area_5", "area_6",
-                                                 "icon", "map1", "map2", "yaji", "koware", "suuji"};
-        for (int map = 270; map <= 299; ++map) {
+                                                 "icon", "map1", "map2", "yaji", "koware", "suuji", "tsuta"};
+        for (int map = 270; map <= 305; ++map) {
             for (int area = 0; area <= 12; ++area) {
                 for (const char* layer : layers) {
                     v.push_back(LayoutNameHash(fmt::format("ui{}a{:02}_l_{}", map, area, layer)));
@@ -1326,9 +1335,10 @@ void LayoutObjectConstants(RCtx* ctx, RFunc original) {
                options.hud_dx[part];
     float dy = options.hud_dy[part];
     if (hash == FRENZY_GAUGE && (HudPartScale(HUD_PARTY) < 0.999f || HudPartScale(HUD_BARS) < 0.999f)) {
-        // Its stock y=45–58 crosses the scaled names. Put the whole gauge just past their right edge.
-        const float party_right = (94.0f + options.hud_dx[HUD_PARTY]) * HudPartScale(HUD_PARTY);
-        dx += std::max(0.0f, party_right / HudPartScale(HUD_BARS) - options.hud_dx[HUD_BARS]);
+        // Its stock y=45–58 crosses the scaled names and party buff icons; place it cleanly to their right.
+        const float party_right = (124.0f + options.hud_dx[HUD_PARTY]) * HudPartScale(HUD_PARTY);
+        const float frenzy_left = (5.0f + options.hud_dx[HUD_BARS]) * HudPartScale(HUD_BARS);
+        dx += std::max(0.0f, (party_right - frenzy_left) / HudPartScale(HUD_BARS));
     }
     if (part == HUD_MAP) {  // (the monster's life plate and the damage meter sit over its top: it goes down under them)
         const float bottom = MonsterHp::PanelBottom().load(std::memory_order_relaxed);
