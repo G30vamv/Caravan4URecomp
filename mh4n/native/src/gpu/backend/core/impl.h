@@ -218,6 +218,9 @@ struct Recorder::Impl {
         };
         std::array<Bound, 4> sets{};
         u64 unbound_sets = 0;
+        bool vertex_info_known = false;
+        s32 base_vertex = 0;
+        u32 base_instance = 0;
     } d3d12_bindings;
 #endif
     bool viewport_known = false, scissor_known = false;

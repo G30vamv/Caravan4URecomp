@@ -103,6 +103,13 @@ std::shared_ptr<::plume::RenderPipelineLayout> MakePipelineLayout(Backend::Impl&
     layout_desc.descriptorSetDescs = descs.data();
     layout_desc.descriptorSetDescsCount = static_cast<uint32_t>(descs.size());
 #ifdef C4U_D3D12_RHI
+    const ::plume::RenderPushConstantRange vertex_info_range(0, 15, 0, sizeof(s32) * 2,
+                                                             ::plume::RenderShaderStageFlag::VERTEX);
+    if (backend.d3d12) {
+        if (sets.size() > 15) return nullptr;
+        layout_desc.pushConstantRanges = &vertex_info_range;
+        layout_desc.pushConstantRangesCount = 1;
+    }
     layout_desc.allowInputLayout = backend.d3d12 != nullptr;
     layout_desc.rootDescriptorDescs = roots.data();
     layout_desc.rootDescriptorDescsCount = static_cast<u32>(roots.size());

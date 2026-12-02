@@ -191,6 +191,16 @@ void BindD3D12(Recorder::Impl& recorder, const BindingSet::Impl& set, u32 index,
         std::ranges::copy(offsets, cached->offsets.begin());
     }
 }
+
+void BindD3D12VertexInfo(Recorder::Impl& recorder, s32 base_vertex, u32 first_instance) {
+    auto& dx = recorder.d3d12_bindings;
+    if (dx.vertex_info_known && dx.base_vertex == base_vertex && dx.base_instance == first_instance) return;
+    const s32 info[2] = {base_vertex, static_cast<s32>(first_instance)};
+    recorder.list->setGraphicsPushConstants(0, info, 0, sizeof(info));
+    dx.vertex_info_known = true;
+    dx.base_vertex = base_vertex;
+    dx.base_instance = first_instance;
+}
 #endif
 
 } // namespace
@@ -454,7 +464,10 @@ void Recorder::Draw(u32 vertex_count, u32 instance_count, u32 first_vertex, u32 
     RHI_REQUIRE(impl_->in_pass, "Draw outside a pass");
 #ifdef C4U_D3D12_RHI
     if (impl_->backend->d3d12) {
-        if (!impl_->d3d12_bindings.unbound_sets) impl_->list->drawInstanced(vertex_count, instance_count, first_vertex, first_instance);
+        if (!impl_->d3d12_bindings.unbound_sets) {
+            BindD3D12VertexInfo(*impl_, static_cast<s32>(first_vertex), first_instance);
+            impl_->list->drawInstanced(vertex_count, instance_count, first_vertex, first_instance);
+        }
         return;
     }
 #endif
@@ -469,7 +482,10 @@ void Recorder::DrawIndexed(u32 index_count, u32 instance_count, u32 first_index,
     RHI_REQUIRE(impl_->in_pass, "DrawIndexed outside a pass");
 #ifdef C4U_D3D12_RHI
     if (impl_->backend->d3d12) {
-        if (!impl_->d3d12_bindings.unbound_sets) impl_->list->drawIndexedInstanced(index_count, instance_count, first_index, vertex_offset, first_instance);
+        if (!impl_->d3d12_bindings.unbound_sets) {
+            BindD3D12VertexInfo(*impl_, vertex_offset, first_instance);
+            impl_->list->drawIndexedInstanced(index_count, instance_count, first_index, vertex_offset, first_instance);
+        }
         return;
     }
 #endif

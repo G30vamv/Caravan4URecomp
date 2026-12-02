@@ -191,6 +191,8 @@ Result<std::vector<u8>> ShaderCompiler::CompileUncached(const ShaderCode& shader
         s.spvc_compiler_options_set_uint(options, SPVC_COMPILER_OPTION_HLSL_SHADER_MODEL, 60) != SPVC_SUCCESS ||
         s.spvc_compiler_options_set_bool(options, SPVC_COMPILER_OPTION_FLIP_VERTEX_Y,
                                          stage == ShaderStage::Vertex) != SPVC_SUCCESS ||
+        s.spvc_compiler_options_set_bool(options, SPVC_COMPILER_OPTION_HLSL_SUPPORT_NONZERO_BASE_VERTEX_BASE_INSTANCE,
+                                         stage == ShaderStage::Vertex) != SPVC_SUCCESS ||
         s.spvc_compiler_install_compiler_options(compiler, options) != SPVC_SUCCESS) {
         return Error{s.spvc_context_get_last_error_string(context.get())};
     }
@@ -200,18 +202,30 @@ Result<std::vector<u8>> ShaderCompiler::CompileUncached(const ShaderCode& shader
         return Error{s.spvc_context_get_last_error_string(context.get())};
     }
     std::string hlsl_source;
-    if (std::strstr(hlsl, "umulExtended(") != nullptr) {
-        // SPIRV-Cross emits GLSL's umulExtended directly in HLSL SM 6.0; supply exact 32x32->64 polyfill.
-        hlsl_source =
-            "void umulExtended(uint x, uint y, out uint msb, out uint lsb) {\n"
-            "    uint x0 = x & 0xffffu, x1 = x >> 16;\n"
-            "    uint y0 = y & 0xffffu, y1 = y >> 16;\n"
-            "    uint p00 = x0 * y0, p01 = x0 * y1, p10 = x1 * y0, p11 = x1 * y1;\n"
-            "    uint mid = (p00 >> 16) + (p01 & 0xffffu) + (p10 & 0xffffu);\n"
-            "    lsb = (mid << 16) | (p00 & 0xffffu);\n"
-            "    msb = p11 + (p01 >> 16) + (p10 >> 16) + (mid >> 16);\n"
-            "}\n";
-        hlsl_source += hlsl;
+    const bool needs_umul = std::strstr(hlsl, "umulExtended(") != nullptr;
+    constexpr std::string_view kVertexInfo = "cbuffer SPIRV_Cross_VertexInfo";
+    const char* vertex_info = stage == ShaderStage::Vertex ? std::strstr(hlsl, kVertexInfo.data()) : nullptr;
+    if (needs_umul || vertex_info != nullptr) {
+        if (needs_umul) {
+            // SPIRV-Cross emits GLSL's umulExtended directly in HLSL SM 6.0; supply exact 32x32->64 polyfill.
+            hlsl_source =
+                "void umulExtended(uint x, uint y, out uint msb, out uint lsb) {\n"
+                "    uint x0 = x & 0xffffu, x1 = x >> 16;\n"
+                "    uint y0 = y & 0xffffu, y1 = y >> 16;\n"
+                "    uint p00 = x0 * y0, p01 = x0 * y1, p10 = x1 * y0, p11 = x1 * y1;\n"
+                "    uint mid = (p00 >> 16) + (p01 & 0xffffu) + (p10 & 0xffffu);\n"
+                "    lsb = (mid << 16) | (p00 & 0xffffu);\n"
+                "    msb = p11 + (p01 >> 16) + (p10 >> 16) + (mid >> 16);\n"
+                "}\n";
+        }
+        if (vertex_info != nullptr) {
+            const size_t prefix = static_cast<size_t>(vertex_info - hlsl) + kVertexInfo.size();
+            hlsl_source.append(hlsl, prefix);
+            hlsl_source += " : register(b0, space15)";
+            hlsl_source += hlsl + prefix;
+        } else {
+            hlsl_source += hlsl;
+        }
         hlsl = hlsl_source.c_str();
     }
     IDxcCompiler3* compiler_raw = nullptr;
