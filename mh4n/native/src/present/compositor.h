@@ -59,6 +59,9 @@ public:
     // reused (or a frame image freed) while the GPU still reads it.
     std::vector<gpu::rhi::Wait> waits;
 
+    // Combines waits and retained resources when multiple Compose calls share one submission.
+    void Merge(ComposeResult&& other);
+
 private:
     friend class Compositor;
     struct CpuTexture;

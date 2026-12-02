@@ -26,6 +26,7 @@ ID3D12Resource* NativeImage(const Image& image);
 Result<std::shared_ptr<Image>> WrapBackBuffer(Backend& backend, ID3D12Resource* resource);
 Result<std::shared_ptr<Image>> WrapComputeOutput(Backend& backend, ID3D12Resource* resource);
 void PrepareComputeInput(Recorder& recorder, Image& image);
+void PrepareComputeOutput(Recorder& recorder, Image& image);
 void MarkComputeOutputCommon(Image& image);
 
 } // namespace mh4n::gpu::rhi::d3d12

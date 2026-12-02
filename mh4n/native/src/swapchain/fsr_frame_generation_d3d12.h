@@ -11,10 +11,11 @@ struct ID3D12Resource;
 
 namespace mh4n::swapchain::detail {
 
-// Records standalone FidelityFX interpolation on a D3D12 direct command list.
-// The caller must submit every recording and retire it before recording again or destroying this object.
+// Records standalone FidelityFX interpolation on a D3D12 direct command list across a ring of outputs.
+// The caller must retire the submission of a given output slot before reusing that slot.
 class FsrFrameGenerationD3D12 {
 public:
+    static constexpr std::size_t OutputCount = 3;
     enum class Result { Failed, History, Generated };
 
     static std::unique_ptr<FsrFrameGenerationD3D12> Create(ID3D12Device& device, std::uint32_t width,
@@ -22,9 +23,10 @@ public:
     ~FsrFrameGenerationD3D12();
 
     // The input is an RGBA8 texture at the context size, in NON_PIXEL_SHADER_RESOURCE state.
-    // The output is in COMMON. It can be recorded for composition in the same command list.
-    Result Record(ID3D12GraphicsCommandList& commands, ID3D12Resource& input, float elapsed_ms, bool reset);
-    ID3D12Resource& Output() const;
+    // The selected output is expected and left in COMMON; it can be sampled in the same command list.
+    Result Record(ID3D12GraphicsCommandList& commands, ID3D12Resource& input, std::size_t output_index, float elapsed_ms,
+                  bool reset);
+    ID3D12Resource& Output(std::size_t output_index = 0) const;
 
 private:
     struct State;

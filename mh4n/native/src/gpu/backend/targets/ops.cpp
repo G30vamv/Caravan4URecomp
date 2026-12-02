@@ -522,6 +522,16 @@ void d3d12::PrepareComputeInput(Recorder& recorder, Image& image) {
     img.dirty = false;
 }
 
+void d3d12::PrepareComputeOutput(Recorder& recorder, Image& image) {
+    auto& r = recorder.impl();
+    auto& img = image.impl();
+    Settle(r);
+    Acquire(r, img);
+    if (static_cast<::plume::D3D12Texture*>(img.texture.get())->layout != RenderTextureLayout::GENERAL || img.dirty) {
+        Transition(r, img, RenderTextureLayout::GENERAL);
+    }
+}
+
 void d3d12::MarkComputeOutputCommon(Image& image) {
     auto& img = image.impl();
     static_cast<::plume::D3D12Texture*>(img.texture.get())->layout = RenderTextureLayout::GENERAL;

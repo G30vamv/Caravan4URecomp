@@ -78,7 +78,8 @@ struct FsrFrameGenerationD3D12::State {
     ffxFunctions api{};
     ffxContext context{};
     std::uint32_t width, height;
-    Resource depth, motion, upload, output;
+    Resource depth, motion, upload;
+    std::array<Resource, FsrFrameGenerationD3D12::OutputCount> outputs;
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT depth_footprint{}, motion_footprint{};
     std::uint64_t frame = 0;
     bool failed = false;
@@ -98,12 +99,15 @@ struct FsrFrameGenerationD3D12::State {
 
         auto output_desc = Texture(width, height, DXGI_FORMAT_R8G8B8A8_UNORM);
         output_desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-        output = Allocate(device, output_desc, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
+        for (auto& out : outputs) {
+            out = Allocate(device, output_desc, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
+            if (!out) return false;
+        }
         const auto depth_desc = Texture(width, height, DXGI_FORMAT_R32_FLOAT);
         const auto motion_desc = Texture(width, height, DXGI_FORMAT_R16G16_FLOAT);
         depth = Allocate(device, depth_desc, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST);
         motion = Allocate(device, motion_desc, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST);
-        if (!output || !depth || !motion) return false;
+        if (!depth || !motion) return false;
 
         UINT64 depth_bytes = 0, motion_bytes = 0;
         device.GetCopyableFootprints(&depth_desc, 0, 1, 0, &depth_footprint, nullptr, nullptr, &depth_bytes);
@@ -154,17 +158,18 @@ std::unique_ptr<FsrFrameGenerationD3D12> FsrFrameGenerationD3D12::Create(ID3D12D
 }
 
 FsrFrameGenerationD3D12::Result FsrFrameGenerationD3D12::Record(ID3D12GraphicsCommandList& commands,
-                                                               ID3D12Resource& input, float elapsed_ms, bool reset) {
+                                                               ID3D12Resource& input, std::size_t output_index,
+                                                               float elapsed_ms, bool reset) {
     State& s = *state_;
     const auto desc = input.GetDesc();
-    if (s.failed || desc.Width != s.width || desc.Height != s.height ||
+    if (s.failed || output_index >= s.outputs.size() || desc.Width != s.width || desc.Height != s.height ||
         desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM || desc.SampleDesc.Count != 1) return Result::Failed;
     if (!s.frame) {
         PrepareNeutralInput(commands, *s.upload, *s.depth, s.depth_footprint);
         PrepareNeutralInput(commands, *s.upload, *s.motion, s.motion_footprint);
         reset = true;
-    } else {
-        // The caller has retired the first command list, including the copies of the neutral inputs.
+    } else if (s.frame >= 4) {
+        // After a full swapchain/FG ring cycle, the frame-0 copies of the neutral inputs have retired.
         s.upload.reset();
     }
 
@@ -193,7 +198,7 @@ FsrFrameGenerationD3D12::Result FsrFrameGenerationD3D12::Record(ID3D12GraphicsCo
     dispatch.header.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION;
     dispatch.commandList = &commands;
     dispatch.presentColor = ffxApiGetResourceDX12(&input);
-    dispatch.outputs[0] = ffxApiGetResourceDX12(s.output.get(), FFX_API_RESOURCE_STATE_COMMON);
+    dispatch.outputs[0] = ffxApiGetResourceDX12(s.outputs[output_index].get(), FFX_API_RESOURCE_STATE_COMMON);
     dispatch.numGeneratedFrames = 1;
     dispatch.reset = reset;
     dispatch.backbufferTransferFunction = FFX_API_BACKBUFFER_TRANSFER_FUNCTION_SRGB;
@@ -208,8 +213,8 @@ FsrFrameGenerationD3D12::Result FsrFrameGenerationD3D12::Record(ID3D12GraphicsCo
     return reset || !dispatch.numGeneratedFrames ? Result::History : Result::Generated;
 }
 
-ID3D12Resource& FsrFrameGenerationD3D12::Output() const {
-    return *state_->output;
+ID3D12Resource& FsrFrameGenerationD3D12::Output(std::size_t output_index) const {
+    return *state_->outputs[output_index];
 }
 
 } // namespace mh4n::swapchain::detail

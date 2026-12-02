@@ -126,10 +126,15 @@ struct Presenter::Impl {
     double frame_interval_us = 0;
     bool reset_interpolation = true;
 #ifdef C4U_D3D12_RHI
+    struct DxgiFgSlot {
+        std::shared_ptr<rhi::Image> input;
+        std::shared_ptr<rhi::Image> output;
+        std::shared_ptr<const void> direct_input;
+        rhi::TimelineValue busy_until = 0;
+    };
     std::unique_ptr<detail::FsrFrameGenerationD3D12> dxgi_fg;
-    std::shared_ptr<rhi::Image> dxgi_fg_input, dxgi_fg_output;
-    std::shared_ptr<const void> dxgi_fg_direct_input;
-    rhi::TimelineValue dxgi_fg_last_use = 0;
+    std::array<DxgiFgSlot, detail::FsrFrameGenerationD3D12::OutputCount> dxgi_fg_ring;
+    std::size_t dxgi_fg_next = 0;
     bool dxgi_fg_failed = false;
     bool dxgi_occluded = false;
 #endif
@@ -371,12 +376,12 @@ struct Presenter::Impl {
         return true;
     }
 
-    bool PresentDxgi(const Work& work, PendingRow& out, [[maybe_unused]] bool generated = false) {
-        if ((made_for_w != work.width || made_for_h != work.height) && !MakeDxgi(work.width, work.height)) {
+    bool AcquireDxgiTarget(u32 width, u32 height, bool vsync, u32& index) {
+        if ((made_for_w != width || made_for_h != height) && !MakeDxgi(width, height)) {
             return false;
         }
         if (!dxgi) return false;
-        if (work.vsync) {
+        if (vsync) {
             HRESULT ready;
             do {
                 if (StopFlag()) return false;
@@ -384,23 +389,20 @@ struct Presenter::Impl {
             } while (ready == DXGI_ERROR_WAIT_TIMEOUT);
             if (FAILED(ready)) return false;
         }
-        const auto index = dxgi->BackBufferIndex();
+        index = dxgi->BackBufferIndex();
         backend->WaitIdle(dxgi_used[index]);
-        auto& image = dxgi_images[index];
-        if (!image) {
+        if (!dxgi_images[index]) {
             auto wrapped = rhi::d3d12::WrapBackBuffer(*backend, dxgi->BackBuffer());
             if (!wrapped.ok()) {
                 MH4N_LOG(Error, kLog, "DXGI back buffer: {}", wrapped.error());
                 return false;
             }
-            image = std::move(*wrapped);
+            dxgi_images[index] = std::move(*wrapped);
         }
-        dxgi_used[index] = ComposeInto(*image, work.width, work.height, work, out.row, [&](rhi::Recorder& recorder) {
-            recorder.PrepareForPresent(*image);
-        });
-#ifdef C4U_FIDELITYFX_EXPERIMENT
-        if (generated) dxgi_fg_last_use = dxgi_used[index];
-#endif
+        return true;
+    }
+
+    bool FinishDxgiPresent(const Work& work, PendingRow& out) {
         // DXGI presentation can wait on the display. Game threads can continue submitting to the direct queue.
         const HRESULT status = dxgi->Present(work.vsync);
 #ifdef C4U_FIDELITYFX_EXPERIMENT
@@ -417,6 +419,16 @@ struct Presenter::Impl {
         out.row.presented_us = NowUs();
         out.present_id = next_present_id++;
         return true;
+    }
+
+    bool PresentDxgi(const Work& work, PendingRow& out) {
+        u32 index = 0;
+        if (!AcquireDxgiTarget(work.width, work.height, work.vsync, index)) return false;
+        rhi::Image& image = *dxgi_images[index];
+        dxgi_used[index] = ComposeInto(image, work.width, work.height, work, out.row, [&](rhi::Recorder& recorder) {
+            recorder.PrepareForPresent(image);
+        });
+        return FinishDxgiPresent(work, out);
     }
 #endif
 
@@ -516,19 +528,16 @@ struct Presenter::Impl {
 
     // ---- composing --------------------------------------------------------------------------------------------------
 
-    // Composes `work.frame` into `image`, fills `row` and returns the timeline value of the submission. The recorder is
-    // open from BeginRecording to the Submit of the compositor; `finish` runs on it after Compose (PrepareForPresent
-    // for a swapchain image). Runs on the present thread (CheckPresentThread).
+    // Records `work.frame` into `image` on an open `recorder` and updates composition counters/row timings.
     template <class Finish>
-    rhi::TimelineValue ComposeInto(rhi::Image& image, u32 width, u32 height, const Work& work, PresentRow& row,
-                                   Finish&& finish) {
+    present::ComposeResult RecordComposeInto(rhi::Recorder& recorder, rhi::Image& image, u32 width, u32 height,
+                                             const Work& work, PresentRow& row, Finish&& finish) {
         CheckPresentThread("a recording");
         LayoutRequest request = layout_source();
         request.inputs.window_w = width;
         request.inputs.window_h = height;
         const sl::Layout computed = sl::Compute(request.inputs);
 
-        rhi::Recorder recorder = backend->BeginRecording();
         present::ComposeResult result;
         {
             std::lock_guard lock(compose_mutex);
@@ -553,8 +562,6 @@ struct Presenter::Impl {
             hooks.in_composition(work.frame, width, height);
         }
         finish(recorder);
-        CheckPresentThread("a submission");
-        const rhi::TimelineValue value = compositor->Submit(std::move(recorder), std::move(result));
         row.sequence = work.frame.sequence;
         row.game_frame = work.frame.game_frame;
         row.published_us = work.published_us;
@@ -566,7 +573,16 @@ struct Presenter::Impl {
             std::lock_guard lock(m);
             ++stats.composed;
         }
-        return value;
+        return result;
+    }
+
+    template <class Finish>
+    rhi::TimelineValue ComposeInto(rhi::Image& image, u32 width, u32 height, const Work& work, PresentRow& row,
+                                   Finish&& finish) {
+        rhi::Recorder recorder = backend->BeginRecording();
+        present::ComposeResult result = RecordComposeInto(recorder, image, width, height, work, row, std::forward<Finish>(finish));
+        CheckPresentThread("a submission");
+        return compositor->Submit(std::move(recorder), std::move(result));
     }
 
     bool PresentOffscreen(const Work& work, PendingRow& out) {
@@ -623,48 +639,69 @@ struct Presenter::Impl {
 
 #ifdef C4U_FIDELITYFX_EXPERIMENT
 #ifdef C4U_D3D12_RHI
-    std::optional<present::ScreenImage> InterpolateDxgi(const present::ScreenImage& top, u32 width, u32 height,
-                                                        float elapsed_ms, bool reset) {
-        if (dxgi_fg_failed || width < 256 || height < 128) return std::nullopt;
-        if (dxgi_fg_last_use) backend->WaitIdle(dxgi_fg_last_use);
-        dxgi_fg_direct_input.reset();
-        if (!dxgi_fg || dxgi_fg_output->Width() != width || dxgi_fg_output->Height() != height) {
-            dxgi_fg_output.reset();
-            dxgi_fg_input.reset();
+    void DrainDxgiFgRing() {
+        for (auto& slot : dxgi_fg_ring) {
+            if (slot.busy_until) backend->WaitIdle(slot.busy_until);
+            slot = {};
+        }
+        dxgi_fg_next = 0;
+    }
+
+    bool PresentGeneratedDxgi(const Work& work, const present::ScreenImage& top, u32 width, u32 height, float elapsed_ms,
+                              bool reset, PendingRow& out) {
+        if (dxgi_fg_failed || width < 256 || height < 128) return false;
+        if ((made_for_w != work.width || made_for_h != work.height) && !MakeDxgi(work.width, work.height)) {
+            return false;
+        }
+        if (!dxgi) return false;
+
+        if (!dxgi_fg || !dxgi_fg_ring[0].output || dxgi_fg_ring[0].output->Width() != width ||
+            dxgi_fg_ring[0].output->Height() != height) {
+            DrainDxgiFgRing();
+            dxgi_fg.reset();
             auto handles = rhi::d3d12::NativeHandles(*backend);
             dxgi_fg = detail::FsrFrameGenerationD3D12::Create(*handles.device, width, height);
             if (!dxgi_fg) {
                 MH4N_LOG(Warning, kLog, "FidelityFX D3D12 initialization failed; rendered frames remain active");
                 dxgi_fg_failed = true;
-                return std::nullopt;
+                return false;
             }
-            auto output = rhi::d3d12::WrapComputeOutput(*backend, &dxgi_fg->Output());
-            if (!output.ok()) {
-                MH4N_LOG(Warning, kLog, "FidelityFX D3D12 output: {}", output.error());
-                dxgi_fg_failed = true;
-                return std::nullopt;
+            for (std::size_t i = 0; i < dxgi_fg_ring.size(); ++i) {
+                auto output = rhi::d3d12::WrapComputeOutput(*backend, &dxgi_fg->Output(i));
+                if (!output.ok()) {
+                    MH4N_LOG(Warning, kLog, "FidelityFX D3D12 output: {}", output.error());
+                    DrainDxgiFgRing();
+                    dxgi_fg.reset();
+                    dxgi_fg_failed = true;
+                    return false;
+                }
+                dxgi_fg_ring[i].output = std::move(*output);
             }
-            dxgi_fg_output = std::move(*output);
             MH4N_LOG(Info, kLog, "FidelityFX D3D12 frame generation active at {}x{}", width, height);
             reset = true;
         }
 
+        const std::size_t slot_index = dxgi_fg_next;
+        DxgiFgSlot& slot = dxgi_fg_ring[slot_index];
+        if (slot.busy_until) backend->WaitIdle(slot.busy_until);
+        slot.direct_input.reset();
+
         const auto* source = static_cast<const rhi::Image*>(top.image.get());
         const bool already_upright = top.orientation == present::Orientation::Upright && !top.region.x && !top.region.y &&
             source->Width() == width && source->Height() == height && source->GetFormat() == rhi::Format::Rgba8Unorm;
-        if (!already_upright && !dxgi_fg_input) {
+        if (!already_upright && !slot.input) {
             auto input = backend->CreateImage({.format = rhi::Format::Rgba8Unorm, .width = width, .height = height,
                                                .name = "FidelityFX D3D12 input"});
             if (!input.ok()) {
                 MH4N_LOG(Warning, kLog, "FidelityFX D3D12 input: {}", input.error());
                 dxgi_fg_failed = true;
-                return std::nullopt;
+                return false;
             }
-            dxgi_fg_input = std::move(*input);
+            slot.input = std::move(*input);
         }
 
         auto recorder = backend->BeginRecording();
-        present::ComposeResult composed;
+        present::ComposeResult input_composed;
         const rhi::Image* input = source;
         if (!already_upright) {
             present::DisplayFrame color;
@@ -674,34 +711,55 @@ struct Presenter::Impl {
             layout.height = height;
             layout.top_shown = true;
             layout.top = {0, 0, width, height};
-            composed = compositor->Compose(recorder, *dxgi_fg_input, color, layout, {.linear_filter = true});
-            if (!composed.drawn) {
+            input_composed = compositor->Compose(recorder, *slot.input, color, layout, {.linear_filter = true});
+            if (!input_composed.drawn) {
                 reset_interpolation = true;
-                return std::nullopt;
+                return false;
             }
-            input = dxgi_fg_input.get();
+            input = slot.input.get();
         } else {
-            dxgi_fg_direct_input = top.image;
-            if (top.timeline_value) composed.waits.push_back({top.timeline_value, rhi::Stage::ComputeShader});
+            slot.direct_input = top.image;
+            if (top.timeline_value) input_composed.waits.push_back({top.timeline_value, rhi::Stage::ComputeShader});
         }
         rhi::d3d12::PrepareComputeInput(recorder, *const_cast<rhi::Image*>(input));
+        rhi::d3d12::PrepareComputeOutput(recorder, *slot.output);
         const auto result = dxgi_fg->Record(*rhi::d3d12::CommandList(recorder), *rhi::d3d12::NativeImage(*input),
-                                            elapsed_ms, reset);
-        dxgi_fg_last_use = compositor->Submit(std::move(recorder), std::move(composed));
+                                            slot_index, elapsed_ms, reset);
         if (result == detail::FsrFrameGenerationD3D12::Result::Failed) {
             MH4N_LOG(Warning, kLog, "FidelityFX D3D12 dispatch failed; rendered frames remain active");
             dxgi_fg_failed = true;
-            return std::nullopt;
+            return false;
         }
-        if (result != detail::FsrFrameGenerationD3D12::Result::Generated) return std::nullopt;
-        rhi::d3d12::MarkComputeOutputCommon(*dxgi_fg_output);
+        if (result == detail::FsrFrameGenerationD3D12::Result::History) {
+            CheckPresentThread("a submission");
+            slot.busy_until = compositor->Submit(std::move(recorder), std::move(input_composed));
+            dxgi_fg_next = (slot_index + 1) % dxgi_fg_ring.size();
+            return false;
+        }
+
+        rhi::d3d12::MarkComputeOutputCommon(*slot.output);
+        u32 back_index = 0;
+        if (!AcquireDxgiTarget(work.width, work.height, work.vsync, back_index)) {
+            return false;
+        }
         present::ScreenImage image;
-        image.image = dxgi_fg_output;
+        image.image = slot.output;
         image.region = {0, 0, width, height};
         image.width = width;
         image.height = height;
-        image.timeline_value = dxgi_fg_last_use;
-        return image;
+        Work interpolated = work;
+        interpolated.frame.top = std::move(image);
+
+        rhi::Image& back_image = *dxgi_images[back_index];
+        present::ComposeResult present_composed =
+            RecordComposeInto(recorder, back_image, work.width, work.height, interpolated, out.row,
+                            [&](rhi::Recorder& r) { r.PrepareForPresent(back_image); });
+        present_composed.Merge(std::move(input_composed));
+        CheckPresentThread("a submission");
+        const rhi::TimelineValue submitted = compositor->Submit(std::move(recorder), std::move(present_composed));
+        dxgi_used[back_index] = slot.busy_until = submitted;
+        dxgi_fg_next = (slot_index + 1) % dxgi_fg_ring.size();
+        return FinishDxgiPresent(work, out);
     }
 #endif
 
@@ -738,17 +796,6 @@ struct Presenter::Impl {
         }
         frame_interval_us = frame_interval_us == 0 ? static_cast<double>(elapsed)
                                                    : (3 * frame_interval_us + static_cast<double>(elapsed)) / 4;
-        double hz;
-        {
-            std::lock_guard lock(log_mutex);
-            hz = refresh_hz.value_or(0);
-        }
-        // Leave room for intermediate presents within the display refresh budget without blocking vsync.
-        const double min_interval_factor = work.vsync ? 1'850'000.0 : 1'100'000.0;
-        if (hz < 59 || frame_interval_us * hz < min_interval_factor) {
-            reset_interpolation = true;
-            return;
-        }
         const auto [fg_w, fg_h] = FrameGenerationSize(work, top);
         if (fg_w < 256 || fg_h < 128) {
             reset_interpolation = true;
@@ -756,33 +803,24 @@ struct Presenter::Impl {
         }
         const bool reset = std::exchange(reset_interpolation, false);
         const float elapsed_ms = static_cast<float>(elapsed) / 1000.f;
-        std::optional<present::ScreenImage> image;
+        PendingRow generated;
+        bool shown = false;
 #ifdef C4U_D3D12_RHI
-        if (dxgi) image = InterpolateDxgi(top, fg_w, fg_h, elapsed_ms, reset);
-        else
+        if (dxgi) {
+            shown = PresentGeneratedDxgi(work, top, fg_w, fg_h, elapsed_ms, reset, generated);
+        } else
 #endif
         {
             if (!frame_generation) frame_generation = std::make_unique<detail::FsrFrameGeneration>(*backend, *compositor);
-            image = frame_generation->Interpolate(top, fg_w, fg_h, elapsed_ms, reset);
+            const auto image = frame_generation->Interpolate(top, fg_w, fg_h, elapsed_ms, reset);
+            if (!image) return;
+            Work interpolated = work;
+            interpolated.frame.top = *image;
+            shown = PresentOne(interpolated, generated, true);
         }
-        if (!image) return;
-
-        Work interpolated = work;
-        interpolated.frame.top = *image;
-        PendingRow generated;
-        const bool shown =
-#ifdef C4U_D3D12_RHI
-            dxgi ? PresentDxgi(interpolated, generated, true) :
-#endif
-            PresentOne(interpolated, generated, true);
         if (!shown) return;
         WithStats([](Stats& s) { ++s.generated; });
         pending.push_back(std::move(generated));
-        const u64 delay_us = std::min<u64>(static_cast<u64>(frame_interval_us / 2), 20'000);
-        std::unique_lock lock(m);
-        cv.wait_for(lock, std::chrono::microseconds(delay_us), [&] {
-            return StopFlag() || minimised || want_w != work.width || want_h != work.height || mailbox.Has();
-        });
     }
 #endif
 
@@ -1000,9 +1038,8 @@ struct Presenter::Impl {
 #ifdef C4U_FIDELITYFX_EXPERIMENT
         frame_generation.reset();
 #ifdef C4U_D3D12_RHI
-        dxgi_fg_direct_input.reset();
-        dxgi_fg_input.reset();
-        dxgi_fg_output.reset();
+        dxgi_fg_ring = {};
+        dxgi_fg_next = 0;
         dxgi_fg.reset();
 #endif
 #endif

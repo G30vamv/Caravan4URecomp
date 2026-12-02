@@ -694,6 +694,31 @@ ComposeResult Compositor::Compose(rhi::Recorder& recorder, rhi::Image& target, c
     return result;
 }
 
+void ComposeResult::Merge(ComposeResult&& other) {
+    drawn |= other.drawn;
+    for (const rhi::Wait& incoming : other.waits) {
+        bool merged = false;
+        for (rhi::Wait& existing : waits) {
+            if (existing.stage == incoming.stage) {
+                existing.value = std::max(existing.value, incoming.value);
+                merged = true;
+            }
+        }
+        if (!merged) waits.push_back(incoming);
+    }
+    other.waits.clear();
+    if (other.frame_images_ != nullptr && !other.frame_images_->empty()) {
+        if (frame_images_ == nullptr) {
+            frame_images_ = std::move(other.frame_images_);
+        } else {
+            frame_images_->insert(frame_images_->end(), other.frame_images_->begin(), other.frame_images_->end());
+            other.frame_images_.reset();
+        }
+    }
+    cpu_textures_.insert(cpu_textures_.end(), other.cpu_textures_.begin(), other.cpu_textures_.end());
+    other.cpu_textures_.clear();
+}
+
 rhi::TimelineValue Compositor::Submit(rhi::Recorder&& recorder, ComposeResult&& result) {
     State& s = *state_;
     const rhi::TimelineValue value = s.backend->Submit(std::move(recorder), result.waits);
