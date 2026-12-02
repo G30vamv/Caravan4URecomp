@@ -18,6 +18,9 @@ param(
     [ValidateSet("release", "test")][string]$Mode = "release",
     [string]$OutDir = "",
     [string]$BuildDir = "",
+    [string]$FidelityFxSdkDir = "",
+    [string]$PlumeD3D12Dir = "",
+    [string]$D3D12ShaderSdkDir = "",
     [string]$Version = "0.4.0"   # semantic versioning (semver.org); the zip and the tag of a release are named after it
 )
 $ErrorActionPreference = "Stop"
@@ -73,8 +76,40 @@ $pkg = Join-Path $OutDir $name
 if (Test-Path $pkg) { Remove-Item $pkg -Recurse -Force }
 New-Item -ItemType Directory -Force $pkg | Out-Null
 
+# Locate DirectX 12 and AMD FidelityFX SDK 1.1.4 dependencies (required for release packages)
+if (-not $FidelityFxSdkDir) {
+    $candidate = Join-Path $parent "deps\fidelityfx-1.1.4"
+    if (Test-Path -LiteralPath (Join-Path $candidate "ffx-api\include\ffx_api\ffx_framegeneration.h")) { $FidelityFxSdkDir = $candidate }
+}
+if (-not $PlumeD3D12Dir) {
+    $candidate = Join-Path $parent "deps\plume-d3d12"
+    if (Test-Path -LiteralPath (Join-Path $candidate "plume_d3d12.cpp")) { $PlumeD3D12Dir = $candidate }
+}
+if (-not $D3D12ShaderSdkDir) {
+    $candidates = @()
+    if ($env:VULKAN_SDK) { $candidates += $env:VULKAN_SDK }
+    $candidates += "C:\VulkanSDK\1.4.363.0"
+    if (Test-Path "C:\VulkanSDK") {
+        $candidates += @(Get-ChildItem "C:\VulkanSDK" -Directory | Sort-Object Name -Descending | ForEach-Object { $_.FullName })
+    }
+    foreach ($candidate in $candidates) {
+        if ((Test-Path -LiteralPath (Join-Path $candidate "Include\dxc\dxcapi.h")) -and
+            (Test-Path -LiteralPath (Join-Path $candidate "Bin\dxcompiler.dll"))) {
+            $D3D12ShaderSdkDir = $candidate
+            break
+        }
+    }
+}
+if ($Mode -eq "release" -and (-not $FidelityFxSdkDir -or -not $PlumeD3D12Dir -or -not $D3D12ShaderSdkDir)) {
+    throw "Release packaging requires DirectX 12 and FidelityFX SDK dependencies (-FidelityFxSdkDir, -PlumeD3D12Dir, -D3D12ShaderSdkDir)."
+}
+
 # 1. the program, the DLLs, the licenses and a settings file (build.ps1 makes them)
-& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $source "build.ps1") -BuildDir $BuildDir -DistDir $pkg -Release
+$buildArgs = @("-BuildDir", $BuildDir, "-DistDir", $pkg, "-Release")
+if ($FidelityFxSdkDir) { $buildArgs += @("-FidelityFxSdkDir", $FidelityFxSdkDir) }
+if ($PlumeD3D12Dir) { $buildArgs += @("-PlumeD3D12Dir", $PlumeD3D12Dir) }
+if ($D3D12ShaderSdkDir) { $buildArgs += @("-D3D12ShaderSdkDir", $D3D12ShaderSdkDir) }
+& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $source "build.ps1") @buildArgs
 if ($LASTEXITCODE -ne 0) { throw "build.ps1 failed" }
 
 # 2. the two tools the setup needs besides the program (they come from the same build)
@@ -133,7 +168,21 @@ $src = Join-Path $pkg "SOURCE"
 New-Item -ItemType Directory -Force $src | Out-Null
 $tmp = Join-Path $env:TEMP ("c4u-source-" + [guid]::NewGuid().ToString("N"))
 Copy-TrackedFiles (Get-TrackedFiles ".") (Join-Path $tmp "Caravan4URecomp")
-Compress-Archive -Path (Join-Path $tmp "Caravan4URecomp") -DestinationPath (Join-Path $src "Caravan4URecomp-source.zip") -Force
+if ($PlumeD3D12Dir) {
+    $plumeDst = Join-Path $tmp "deps\plume-d3d12"
+    New-Item -ItemType Directory -Force $plumeDst | Out-Null
+    foreach ($f in "plume_d3d12.h", "plume_d3d12.cpp", "D3D12MemAlloc.h", "D3D12MemAlloc.cpp", "LICENSE", "D3D12MA-LICENSE.txt", "d3d12ma.json") {
+        $p = Join-Path $PlumeD3D12Dir $f
+        if (Test-Path -LiteralPath $p -PathType Leaf) { Copy-Item -LiteralPath $p -Destination $plumeDst -Force }
+    }
+}
+if ($FidelityFxSdkDir) {
+    $ffxDst = Join-Path $tmp "deps\fidelityfx-1.1.4"
+    New-Item -ItemType Directory -Force $ffxDst | Out-Null
+    Copy-Item -LiteralPath (Join-Path $FidelityFxSdkDir "LICENSE.txt") -Destination $ffxDst -Force
+    Copy-Item -LiteralPath (Join-Path $FidelityFxSdkDir "ffx-api") -Destination (Join-Path $ffxDst "ffx-api") -Recurse -Force
+}
+Compress-Archive -Path (Join-Path $tmp "*") -DestinationPath (Join-Path $src "Caravan4URecomp-source.zip") -Force
 Remove-Item $tmp -Recurse -Force
 
 # 7. nothing of the game: the checks that must never fail

@@ -9,7 +9,7 @@ The port's own code (windows/ in the source tree, and the files it adds under mh
 General Public License, version 3 or (at your option) any later version (LICENSE), with the additional terms of
 ADDITIONAL-TERMS, like the code it builds on.
 
-Distributed with the Windows program (the folder that holds mh4u-win.exe)
+Distributed with the Windows program (the folder that holds Caravan4URecomp.exe)
 --------------------------------------------------------------------------
 
 SDL 3.4.20 (SDL3.dll, the official MinGW build from https://github.com/libsdl-org/SDL/releases)
@@ -37,6 +37,23 @@ AMD FidelityFX Super Resolution 1.0 (FSR 1), the upscaler option of the program 
     https://github.com/GPUOpen-Effects/FidelityFX-FSR. Compiled into the program as GLSL (comment lines left out, one line changed to
     take the position from the picture's uv); nothing else of AMD's is included.
 
+AMD FidelityFX SDK 1.1.4 (amd_fidelityfx_vk.dll, amd_fidelityfx_dx12.dll, and the ffx-api headers)
+    Copyright (C) 2024 Advanced Micro Devices, Inc. MIT license (LICENSES\AMD-FidelityFX-SDK-1.1.4.txt).
+    The prebuilt signed runtime DLLs sit next to Caravan4URecomp.exe for optional Frame Generation; the ffx-api
+    headers are included in SOURCE\Caravan4URecomp-source.zip under deps\fidelityfx-1.1.4\.
+
+Plume DirectX 12 backend and D3D12 Memory Allocator (plume_d3d12.cpp, D3D12MemAlloc.cpp)
+    Plume: Copyright (c) 2024 renderbag and contributors, MIT license (LICENSES\third-party\plume.txt).
+    D3D12 Memory Allocator: Copyright (c) 2017-2024 Advanced Micro Devices, Inc., MIT license (LICENSES\D3D12MA-LICENSE.txt).
+    Compiled into Caravan4URecomp.exe when built with DirectX 12; their sources are included in
+    SOURCE\Caravan4URecomp-source.zip under deps\plume-d3d12\.
+
+DirectX Shader Compiler (dxcompiler.dll) and SPIRV-Cross (spirv-cross-c-shared.dll)
+    Redistributed from the LunarG Vulkan SDK (LICENSES\VulkanSDK-shader-tools.txt) for runtime translation and
+    compilation of shaders to DXIL when using DirectX 12. DirectX Shader Compiler is under the University of
+    Illinois/NCSA Open Source License and Apache License v2.0 with LLVM Exceptions; SPIRV-Cross is under the
+    Apache License v2.0 / MIT license.
+
 The launcher (Caravan4URecomp-Launcher.exe, windows/launcher/ in the source tree)
     Python code adapted from the author's own other launcher project, under the GNU Affero General Public License v3
     (the author, G30vamv, is the copyright holder of that code). It is packed with PyInstaller (GPL-2.0 with the bootloader
@@ -61,7 +78,7 @@ llvm-mingw's clang and lld (Apache License v2.0 with LLVM Exceptions), CMake (BS
 The menu's look
 ---------------
 
-The in-game menu is drawn with Dear ImGui (MIT, mh4n/port/app/third_party/imgui, with its Vulkan backend) in the Cinzel font
+The in-game menu is drawn with Dear ImGui (MIT, mh4n/port/app/third_party/imgui, with its Vulkan and DirectX 12 backends) in the Cinzel font
 (Copyright 2020 The Cinzel Project Authors, https://github.com/NDISCOVER/Cinzel, SIL Open Font License 1.1: windows/licenses/Cinzel-OFL.txt,
 installed as LICENSES\Cinzel-OFL.txt). The font is embedded in the program, unmodified. The design is that of the menu of my own
 MH3U port; the colours are this game's.
