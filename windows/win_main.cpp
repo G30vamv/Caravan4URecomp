@@ -17,6 +17,7 @@
 #include <atomic>
 #include <mutex>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -343,6 +344,8 @@ public:
     std::atomic<bool> show_monster_hp{false};  // the life of the monster being fought (monster_hp in the ini)
     std::atomic<int> monster_hp_size{100};      // monster_hp_size: the plate's size, percent
     std::atomic<int> monster_hp_pos{0};         // monster_hp_pos: 0 right, 1 left, 2 middle
+    std::array<std::atomic<float>, 4> panel_positions{{-1.0f, -1.0f, -1.0f, -1.0f}};
+    std::atomic<int> moving_panel{-1};
     std::atomic<bool> monster_hp_percent{false};  // monster_hp_percent: the percent of life left over the bar
     std::atomic<bool> monster_size{false};        // monster_size: its size and the crown it would give, under the bar
     std::atomic<bool> monster_parts{false};       // monster_parts: stagger and break progress under the life bar
@@ -353,6 +356,29 @@ public:
     std::map<std::uint32_t, std::string> monster_names;
     std::atomic<sc::Presenter*> presenter{nullptr};
     const ingame::Overlay* menu = nullptr;  // the in-game settings menu, drawn last (ingame_menu.h)
+
+    ingame::HudView PanelView() const {
+        ingame::HudView view = MonsterView();
+        view.bar_scale = static_cast<float>(monster_hp_size.load()) / 100.0f;
+        view.bar_pos = monster_hp_pos.load();
+        view.spanish = hud_spanish.load();
+        view.life_x = panel_positions[0].load();
+        view.life_y = panel_positions[1].load();
+        view.damage_x = panel_positions[2].load();
+        view.damage_y = panel_positions[3].load();
+        view.moving_panel = moving_panel.load();
+        if (view.moving_panel >= 0) {
+            if (view.bars.empty()) {
+                ingame::HudBar preview;
+                preview.name = view.spanish ? "Vida del monstruo" : "Monster life";
+                preview.hp = 750;
+                preview.max = 1000;
+                view.bars.push_back(std::move(preview));
+            }
+            if (!view.meter.show) view.meter = {true, "250", "50", "35"};
+        }
+        return view;
+    }
 
     void Record(void* recorder, std::uint32_t width, std::uint32_t height) override {
         sc::Presenter* owner = presenter.load();
@@ -367,7 +393,7 @@ public:
 private:
     // what the hunt shows over the game: the monster's life (monster_hp) and the hold that ends the wait after a quest (skip_end)
     void DrawHunt(void* recorder, std::uint32_t width, std::uint32_t height) const {
-        ingame::HudView view = MonsterView();
+        ingame::HudView view = PanelView();
         const std::string buttons = Port::Hooks::SkipEndButtons();
         const float hold = buttons.empty() ? 0.0f : Port::Hooks::EndSkipHold();
         const bool asked = !buttons.empty() && Port::Hooks::EndSkipRequested();
@@ -505,10 +531,7 @@ private:
             }
             view.bars.push_back(std::move(bar));
         }
-        view.bar_scale = static_cast<float>(monster_hp_size.load()) / 100.0f;
-        view.bar_pos = monster_hp_pos.load();
         view.bar_percent = monster_hp_percent.load();
-        view.spanish = hud_spanish.load();
         return view;
     }
 
@@ -980,7 +1003,7 @@ struct Ini {
             {"Audio", {"volume"}},
             {"Controls", {"kick", "target", "skip_end", "skip_end_hold", "skip_key", "skip_pad", "map_key", "map_pad", "circle_pad_pro", "mouse_camera", "hid_pads", "hidhide_ask"}},
             {"Online", {"nick", "join_address", "host_port", "lobby", "online_touch"}},
-            {"Mods", {"monster_hp", "qol_hold_gather", "qol_flex_cancel", "qol_sharpen_cancel", "qol_rewards_no_limit", "rewards_send_all", "key_quests", "invincible", "inf_items", "inf_sharpness", "trace_hits", "damage_mult", "damage_meter", "monster_hp_size", "monster_hp_pos", "monster_hp_percent", "monster_size", "monster_parts", "hud_scale", "hud_parts", "hud_scale_clock", "hud_scale_bars", "hud_scale_sharpness", "hud_scale_party", "hud_scale_map", "hud_scale_target", "hud_scale_items"}},
+            {"Mods", {"monster_hp", "qol_hold_gather", "qol_flex_cancel", "qol_sharpen_cancel", "qol_rewards_no_limit", "rewards_send_all", "key_quests", "invincible", "inf_items", "inf_sharpness", "trace_hits", "damage_mult", "damage_meter", "monster_hp_size", "monster_hp_pos", "monster_hp_x", "monster_hp_y", "damage_meter_x", "damage_meter_y", "monster_hp_percent", "monster_size", "monster_parts", "hud_scale", "hud_parts", "hud_scale_clock", "hud_scale_bars", "hud_scale_sharpness", "hud_scale_party", "hud_scale_map", "hud_scale_target", "hud_scale_items"}},
             {"Other", {"language", "discord_presence", "auto_backup", "trace_panels"}},
         };
         std::vector<std::string> out;
@@ -1893,6 +1916,11 @@ int main(int argc, char** argv) {
     g_cursor.show_damage.store(show_damage);
     g_cursor.monster_hp_size.store(monster_hp_size);
     g_cursor.monster_hp_pos.store(pos_index(monster_hp_pos));
+    constexpr const char* panel_keys[] = {"monster_hp_x", "monster_hp_y", "damage_meter_x", "damage_meter_y"};
+    for (std::size_t i = 0; i < std::size(panel_keys); ++i) {
+        const float value = std::strtof(ini.Get(panel_keys[i], "-1").c_str(), nullptr);
+        g_cursor.panel_positions[i].store(std::isfinite(value) && value >= 0.0f ? std::min(value, 1.0f) : -1.0f);
+    }
     g_cursor.monster_hp_percent.store(monster_hp_percent);
     g_cursor.monster_size.store(monster_size);
     g_cursor.monster_parts.store(monster_parts);
@@ -2197,16 +2225,131 @@ int main(int argc, char** argv) {
         ini.Set("nick", "Hunter" + std::to_string(1000 + static_cast<int>(SDL_GetPerformanceCounter() % 9000)));
         ini.Save();
     }
+    int panel_drag = -1;
+    int panel_stick_x = 0, panel_stick_y = 0;
+    float panel_grab_x = 0.0f, panel_grab_y = 0.0f;
+    Uint64 panel_repeat_at = 0;
+    const auto save_panels = [&] {
+        for (std::size_t i = 0; i < std::size(panel_keys); ++i) {
+            ini.Set(panel_keys[i], std::to_string(g_cursor.panel_positions[i].load()));
+        }
+        ini.Save();
+    };
+    const auto reset_panels = [&] {
+        for (auto& position : g_cursor.panel_positions) position.store(-1.0f);
+        save_panels();
+    };
+    const auto edit_panels = [&](const SDL_Event& event, int stick_x = 0, int stick_y = 0) {
+        int panel = g_cursor.moving_panel.load();
+        const SDL_Keycode key = event.type == SDL_EVENT_KEY_DOWN ? event.key.key : SDLK_UNKNOWN;
+        const int button = event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN ? event.gbutton.button : -1;
+        if (key == SDLK_ESCAPE || key == SDLK_F1 || button == SDL_GAMEPAD_BUTTON_EAST ||
+            (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN && event.button.button == SDL_BUTTON_RIGHT)) {
+            g_cursor.moving_panel.store(-1);
+            panel_drag = -1;
+            panel_stick_x = panel_stick_y = 0;
+            save_panels();
+            return;
+        }
+        if (key == SDLK_TAB || button == SDL_GAMEPAD_BUTTON_SOUTH) {
+            g_cursor.moving_panel.store(1 - panel);
+            return;
+        }
+        if (event.type == SDL_EVENT_WINDOW_FOCUS_LOST ||
+            (event.type == SDL_EVENT_MOUSE_BUTTON_UP && event.button.button == SDL_BUTTON_LEFT)) {
+            panel_drag = -1;
+            if (event.type == SDL_EVENT_WINDOW_FOCUS_LOST) panel_stick_x = panel_stick_y = 0;
+            save_panels();
+            return;
+        }
+        if (event.type == SDL_EVENT_GAMEPAD_AXIS_MOTION) {
+            const int dir = (event.gaxis.value > 16000) - (event.gaxis.value < -16000);
+            if (event.gaxis.axis == SDL_GAMEPAD_AXIS_LEFTX) panel_stick_x = dir;
+            if (event.gaxis.axis == SDL_GAMEPAD_AXIS_LEFTY) panel_stick_y = dir;
+            return;
+        }
+        if (event.type == SDL_EVENT_GAMEPAD_REMOVED) panel_stick_x = panel_stick_y = 0;
+        const int dx = stick_x + (key == SDLK_RIGHT || button == SDL_GAMEPAD_BUTTON_DPAD_RIGHT) -
+                       (key == SDLK_LEFT || button == SDL_GAMEPAD_BUTTON_DPAD_LEFT);
+        const int dy = stick_y + (key == SDLK_DOWN || button == SDL_GAMEPAD_BUTTON_DPAD_DOWN) -
+                       (key == SDLK_UP || button == SDL_GAMEPAD_BUTTON_DPAD_UP);
+        const bool press = event.type == SDL_EVENT_MOUSE_BUTTON_DOWN && event.button.button == SDL_BUTTON_LEFT;
+        const bool drag = event.type == SDL_EVENT_MOUSE_MOTION && panel_drag >= 0 && (event.motion.state & SDL_BUTTON_LMASK);
+        if (!press && !drag && dx == 0 && dy == 0) return;
+        int width = 0, height = 0;
+        SDL_GetWindowSizeInPixels(window, &width, &height);
+        if (width <= 0 || height <= 0) return;
+        const auto bounds = ingame::HudPlacementOf(g_cursor.PanelView(), static_cast<float>(width), static_cast<float>(height));
+        const float density = SDL_GetWindowPixelDensity(window);
+        if (press) {
+            const float x = event.button.x * density, y = event.button.y * density;
+            if (bounds.damage.Contains(x, y)) panel = 1;
+            else if (bounds.life.Contains(x, y)) panel = 0;
+            else return;
+            const auto& rect = panel == 0 ? bounds.life : bounds.damage;
+            panel_drag = panel;
+            panel_grab_x = x - rect.x0;
+            panel_grab_y = y - rect.y0;
+            g_cursor.moving_panel.store(panel);
+            return;
+        }
+        if (drag) panel = panel_drag;
+        const auto& rect = panel == 0 ? bounds.life : bounds.damage;
+        const float x = drag ? event.motion.x * density - panel_grab_x : rect.x0 + dx * width * 0.0125f;
+        const float y = drag ? event.motion.y * density - panel_grab_y : rect.y0 + dy * height * 0.0125f;
+        g_cursor.panel_positions[panel * 2].store(std::clamp(x / std::max(1.0f, width - rect.W()), 0.0f, 1.0f));
+        g_cursor.panel_positions[panel * 2 + 1].store(std::clamp(y / std::max(1.0f, height - rect.H()), 0.0f, 1.0f));
+    };
     ingame::Host menu_host;
+    SDL_AudioStream* menu_sound = nullptr;
+    Uint64 last_menu_sound = 0;
+    bool menu_sound_unavailable = false;
+    menu_host.tick = [&](bool change) {
+        const Uint64 now = SDL_GetTicks();
+        const float volume = std::clamp(std::atoi(volume_value.c_str()), 0, 100) / 100.0f;
+        if (volume == 0 || menu_sound_unavailable || now - last_menu_sound < 80) return;
+        constexpr int rate = 48000;
+        constexpr float duration = 0.072f;
+        float samples[3456];
+        if (!menu_sound) {
+            const SDL_AudioSpec spec{SDL_AUDIO_F32, 1, rate};
+            menu_sound = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, nullptr, nullptr);
+            if (!menu_sound || !SDL_ResumeAudioStreamDevice(menu_sound)) {
+                std::fprintf(stderr, "mh4u-win: could not start F1 audio (%s)\n", SDL_GetError());
+                if (menu_sound) SDL_DestroyAudioStream(std::exchange(menu_sound, nullptr));
+                menu_sound_unavailable = true;
+                return;
+            }
+        }
+        const int queued = SDL_GetAudioStreamQueued(menu_sound);
+        if (queued >= static_cast<int>(sizeof(samples))) return;
+        last_menu_sound = now;
+        const float gain = 0.085f * std::sqrt(volume);
+        for (std::size_t i = 0; i < std::size(samples); ++i) {
+            const float t = static_cast<float>(i) / rate;
+            const float envelope = std::min(t / 0.005f, 1.0f) * std::max(0.0f, 1.0f - t / duration);
+            samples[i] = gain * envelope * envelope * std::sin(6.283185f * ((change ? 680.0f : 560.0f) - 800.0f * t) * t);
+        }
+        // Each cue is a one-shot. Flush the resampler's tail so it cannot hold up the next cue.
+        if (!SDL_PutAudioStreamData(menu_sound, samples, sizeof(samples)) || !SDL_FlushAudioStream(menu_sound)) {
+            std::fprintf(stderr, "mh4u-win: could not queue F1 audio (%s)\n", SDL_GetError());
+            SDL_DestroyAudioStream(std::exchange(menu_sound, nullptr));
+            menu_sound_unavailable = true;
+        }
+    };
     menu_host.value = [&](const std::string& key) -> std::string {
         if (key == "graphics_backend_available") return d3d12_available ? "on" : "off";
         if (key == "graphics_backend") return ini.Get(key, "vulkan");
+        if (key == "graphics_backend_active") return use_d3d12 ? "DirectX 12" : "Vulkan";
+        if (key == "hd_textures") return on(ini.Get(key), true) ? "on" : "off";
+        if (key == "controller_family") return g_pad_kind.load() == 2 ? "ps" : g_pad_kind.load() == 3 ? "nintendo" : "xbox";
 #ifdef C4U_FIDELITYFX_EXPERIMENT
         if (key == "frame_generation_available") {
             const bool wants_dx12 = d3d12_available && ini.Get("graphics_backend") == "d3d12";
             return (wants_dx12 ? fg_d3d12 : fg_vulkan) ? "on" : "off";
         }
         if (key == "frame_generation") return ini.Get(key, "off");
+        if (key == "frame_generation_active") return frame_generation ? "on" : "off";
 #endif
         if (key == "skip_binding") {  // the keyboard key and the controller's button / axis that skip a cutscene
             std::string pad = "-";
@@ -2355,6 +2498,7 @@ int main(int argc, char** argv) {
         } else if (key == "monster_hp_pos") {
             monster_hp_pos = value;
             g_cursor.monster_hp_pos.store(pos_index(value));
+            reset_panels();
         } else if (key == "monster_parts") {
             monster_parts = value == "on";
             g_cursor.monster_parts.store(monster_parts);
@@ -2403,6 +2547,15 @@ int main(int argc, char** argv) {
     menu_host.quit = [&] { running = false; };
     saveimport::Found import_found;  // what the last folder chosen to import from holds
     menu_host.action = [&](const std::string& name) -> std::string {
+        if (name == "move_panels") {
+            panel_drag = -1;
+            g_cursor.moving_panel.store(0);
+            return "";
+        }
+        if (name == "reset_panels") {
+            reset_panels();
+            return "Panel positions reset.";
+        }
         if (name == "addresses") {  // the addresses a friend can use: "ip|where|vpn" a line, the virtual networks first
             std::string out;
             for (const netaddr::Address& a : netaddr::Find()) out += a.ip + "|" + a.where + "|" + (a.vpn ? "1" : "0") + '\n';
@@ -2436,8 +2589,7 @@ int main(int argc, char** argv) {
         }
         if (name == "save_pending") return savemgr::Pending(user_path());
         if (name == "save_unstage") {
-            savemgr::CancelRestore(user_path());
-            return "";
+            return savemgr::CancelRestore(user_path()) ? "The restore was cancelled." : "Could not cancel the restore.";
         }
         if (name.rfind("item_names:", 0) == 0) {  // "number|name" a line, from the file made from the player's own game
             return ItemNames(ini.exedir, ini.Get("game"), name.substr(11));
@@ -2505,8 +2657,7 @@ int main(int argc, char** argv) {
         }
         if (name == "import_pending") return saveimport::Pending(user_path()).empty() ? "" : "1";
         if (name == "import_cancel") {
-            saveimport::Cancel(user_path());
-            return "";
+            return saveimport::Cancel(user_path()) ? "The import was cancelled." : "Could not cancel the import.";
         }
         if (name == "open_saves" || name == "open_extra" || name == "open_backups" || name == "open_mods") {
             if (user_folder().empty()) return "No user folder is set";
@@ -2845,7 +2996,10 @@ int main(int argc, char** argv) {
                 int kind = 0;
                 if (ids != nullptr && count > 0) {
                     const SDL_GamepadType type = SDL_GetGamepadTypeForID(ids[0]);
-                    kind = (type == SDL_GAMEPAD_TYPE_PS4 || type == SDL_GAMEPAD_TYPE_PS5) ? 2 : 1;
+                    if (type == SDL_GAMEPAD_TYPE_PS3 || type == SDL_GAMEPAD_TYPE_PS4 || type == SDL_GAMEPAD_TYPE_PS5) kind = 2;
+                    else if (type == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO || type == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_LEFT ||
+                             type == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT || type == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_PAIR) kind = 3;
+                    else kind = 1;
                 }
                 SDL_free(ids);
                 if (kind == 0 && !hid_sent.empty()) {  // (a controller only the HID reader has)
@@ -2865,8 +3019,13 @@ int main(int argc, char** argv) {
         }
         SDL_Event event;
         while (SDL_PollEvent(&event)) {
-            const bool menu_open = menu.open;  // as the event found it
+            const bool moving_panels = g_cursor.moving_panel.load() >= 0;
+            const bool menu_open = menu.open || moving_panels;  // as the event found it
             if (setup_active) setup.OnEvent(event, window);
+            else if (moving_panels) {
+                edit_panels(event);
+                (*presenter)->RequestRedraw();
+            }
             else if (event.type == SDL_EVENT_DROP_FILE && game && !user_folder().empty()) {
                 // a mod dropped on the window (a folder or a .zip): it is put in <user>\load\mods and the menu shows the Mods page
                 const std::string dropped = event.drop.data != nullptr ? event.drop.data : "";
@@ -3058,14 +3217,20 @@ int main(int argc, char** argv) {
             }
         }
         if (game) typing.Update(window, mapper);
+        if (g_cursor.moving_panel.load() >= 0 && (panel_stick_x != 0 || panel_stick_y != 0) && SDL_GetTicks() >= panel_repeat_at) {
+            panel_repeat_at = SDL_GetTicks() + 35;
+            edit_panels(SDL_Event{}, panel_stick_x, panel_stick_y);
+            (*presenter)->RequestRedraw();
+        }
+        const bool menu_active = menu.open || g_cursor.moving_panel.load() >= 0;
         {   // the camera takes the mouse (relative mode) only while the game has it: not under the menu or the game's keyboard
-            const bool want = game && mouse_camera && !menu.open && !typing.active && !setup_active && mapper.WantsRelativeMouse();
+            const bool want = game && mouse_camera && !menu_active && !typing.active && !setup_active && mapper.WantsRelativeMouse();
             if (want != SDL_GetWindowRelativeMouseMode(window)) SDL_SetWindowRelativeMouseMode(window, want);
         }
-        if (menu.open != menu_was_open) {  // while the menu is up the game reads no button, stick or touch
-            menu_was_open = menu.open;
-            mapper.SetMuted(menu.open);
-            if (menu.open) {
+        if (menu_active != menu_was_open) {  // while the menu is up the game reads no button, stick or touch
+            menu_was_open = menu_active;
+            mapper.SetMuted(menu_active);
+            if (menu_active) {
                 tracker.Release();
                 touching = false;
                 PadTouch(false, 0.0f, 0.0f);
@@ -3200,7 +3365,7 @@ int main(int argc, char** argv) {
         }
         // the skip button's own state, read from the controller every loop as well as from its events: where an event of Back never
         // comes (the game's own menu is on Back too), the state still does
-        if (game && skip_pad_kind != 0 && !typing.active && !menu.open) {
+        if (game && skip_pad_kind != 0 && !typing.active && !menu_active) {
             static std::chrono::steady_clock::time_point pads_at{};
             static std::vector<SDL_Gamepad*> pads_open;
             const auto now_time = std::chrono::steady_clock::now();
@@ -3303,6 +3468,7 @@ int main(int argc, char** argv) {
     if (hid_guard_armed) hidpads::DisarmGuard();  // a normal end, however short the run was
     shutdown_step("settings saved");
     SDL_DestroyWindow(window);
+    if (menu_sound) SDL_DestroyAudioStream(menu_sound);
     SDL_Quit();
     shutdown_step("SDL closed; the program returns");
     return 0;

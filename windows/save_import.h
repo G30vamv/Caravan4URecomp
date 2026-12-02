@@ -173,9 +173,10 @@ inline std::vector<std::string> Pending(const fs::path& user) {  // the kinds wa
     return kinds;
 }
 
-inline void Cancel(const fs::path& user) {
+inline bool Cancel(const fs::path& user) {
     std::error_code ec;
     fs::remove_all(savemgr::Long(user / kPending), ec);
+    return !ec;
 }
 
 // Copies a set's files aside, to go in at the next start (the folder they came from can then go). False and *error: nothing

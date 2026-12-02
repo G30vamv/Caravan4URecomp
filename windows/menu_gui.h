@@ -24,12 +24,13 @@ namespace ingame {
 struct ViewRow {
     enum Kind { Info, Choice, Toggle, Slider, Button, Text, Room };
     Kind kind = Info;
-    std::string label, value, help;
+    std::string id, label, value, help;
     bool selected = false;
     bool enabled = true;
     bool left = true, right = true;  // Choice: which arrows are usable
     bool on = false;                 // Toggle
     bool caret = false;              // Text: being typed into
+    std::size_t caret_bytes = 0;
     float frac = 0.0f;               // Slider: 0 to 1
     int color = 0;                   // Info: 0 text, 1 notice, 2 dim, 3 good, 4 bad
     bool operator==(const ViewRow&) const = default;
@@ -37,13 +38,26 @@ struct ViewRow {
 
 struct View {
     bool open = false;
+    bool picker = false;
     std::string title;               // the page's name, beside the brand
+    std::string sections;
     std::vector<std::string> tabs;
+    std::vector<std::string> groups;
+    int group = 0;
+    std::string section_previous, section_next, group_previous, group_next;
+    std::vector<std::string> keyboard_keys;
+    std::vector<std::pair<std::string, std::string>> keyboard_hints;
+    int keyboard_selection = 0;
+    std::string modal_title, modal_detail;
+    std::vector<std::string> modal_options;
+    int modal_selection = 0;
+    int modal_current = -1;
     int tab = 0;
     std::vector<ViewRow> rows;
     int sel = -1;                    // the marked row, or -1
     int scroll = -1;                 // first row shown when the wheel scrolled the list (-1: follow the marked row)
     int hover_tab = -1, hover_row = -1;
+    bool mouse = false;
     std::string notice;              // settings that wait for a restart
     std::string message;             // the last thing the menu said
     std::vector<std::pair<std::string, std::string>> keys;  // the bottom line: a key cap and what it does
@@ -59,10 +73,31 @@ struct Rect {
 
 // Where each part of the menu goes in a window of this size, in pixels. `u` is a 640th of the panel's height.
 struct Layout {
-    Rect panel, header, tabs, rows, help, keys;
+    Rect panel, header, sidebar, tabs, rows, help, keys;
     float u = 1.0f, row_h = 55.0f;
 };
-Layout LayoutOf(float width, float height);
+constexpr int kPickerControls = 5;  // search, quantity, destination, add, close
+Layout LayoutOf(float width, float height, bool picker = false);
+Layout SettingsLayoutOf(float width, float height);
+Rect SectionRect(const Layout& layout, int index);
+Rect GroupRect(const Layout& layout, int index, int count);
+Rect RowControl(const Layout& layout, const Rect& row, ViewRow::Kind kind);
+Rect SliderTrack(const Layout& layout, const Rect& control);
+struct ModalLayout {
+    Rect panel, rows;
+    int first = 0, count = 0;
+    float row_height = 0;
+    Rect Row(int visible) const;
+};
+ModalLayout ModalOf(const Layout& layout, int count, int selection);
+Rect PickerControl(const Layout& l, int index);
+struct SearchKeyboardLayout {
+    Rect panel, title, field, keys, hints;
+    float unit = 1.0f;
+    Rect Key(int index) const;
+};
+SearchKeyboardLayout SearchKeyboardOf(float width, float height);
+constexpr int kSearchKeyCount = 46;
 // How many rows fit, and the first one shown so that the marked one is in view.
 void WindowOf(const Layout& layout, std::size_t total, int sel, int* first, int* fit, int scroll = -1);
 
@@ -97,6 +132,8 @@ struct HudView {
     bool bar_percent = false; // the percent of life left over the bar (monster_hp_percent)
     bool spanish = false;
     HudMeter meter;
+    float life_x = -1.0f, life_y = -1.0f, damage_x = -1.0f, damage_y = -1.0f;
+    int moving_panel = -1;   // -1 normal play, 0 life, 1 damage
     // the hold of the buttons that end the wait after a quest (the ini's skip_end): how much is done, 0..1 (0: not held), the
     // player has asked (the hold is done; the others may not have), and the words
     float end_wait = 0.0f;
@@ -105,6 +142,11 @@ struct HudView {
     // the world map is open: the words drawn over the touch button below it (Solo / multiplayer) that say how to press it ("" = none)
     std::string map_hint;
 };
+struct HudPlacement {
+    Rect life, damage;
+    float unit = 1.0f;
+};
+HudPlacement HudPlacementOf(const HudView& view, float width, float height);
 
 // The first start's screen: choosing the two files of the game, then the progress of building the code library for this PC.
 // Every text is already in the language.

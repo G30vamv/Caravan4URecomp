@@ -343,9 +343,10 @@ inline bool StageRestore(const fs::path& user, const std::string& name) {
     return static_cast<bool>(out);
 }
 
-inline void CancelRestore(const fs::path& user) {
+inline bool CancelRestore(const fs::path& user) {
     std::error_code ec;
     fs::remove(BackupsFolder(user) / kPendingFile, ec);
+    return !ec;
 }
 
 // ---- one game at a time on a user folder ----

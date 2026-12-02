@@ -20,6 +20,7 @@
 #include <cstring>
 #include <cstdlib>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -275,17 +276,21 @@ struct Host {
     std::function<void()> quit;
     /// A one-off action by name ("open_textures"); answers with the line the menu shows.
     std::function<std::string(const std::string&)> action;
+    std::function<void(bool)> tick;
 };
 
 // The pages: five tabs, and two that belong to the Online tab (the public rooms and a room's password).
 enum class Page { Graphics, Game, Controls, Audio, Online, Saves, Mods, System, Rooms, Password, Items, Import, Count };
-constexpr int kTabCount = 8;
+inline constexpr Page kPages[] = {Page::Graphics, Page::Game, Page::Controls, Page::Online, Page::Saves, Page::Mods, Page::System};
+constexpr int kTabCount = static_cast<int>(std::size(kPages));
 inline int TabOf(Page page) {
-    if (page == Page::Items) return static_cast<int>(Page::Mods);
-    if (page == Page::Import) return static_cast<int>(Page::Saves);
-    return page == Page::Rooms || page == Page::Password ? static_cast<int>(Page::Online) : static_cast<int>(page);
+    if (page == Page::Items) page = Page::Mods;
+    if (page == Page::Import) page = Page::Saves;
+    if (page == Page::Rooms || page == Page::Password) page = Page::Online;
+    for (int i = 0; i < kTabCount; ++i) if (kPages[i] == page) return i;
+    return 0;
 }
-inline const char* const kTabNames[kTabCount] = {"Graphics", "Game", "Controls", "Audio", "Online", "Saves", "Mods", "System"};
+inline const char* const kTabNames[kTabCount] = {"Graphics", "Game", "Controls", "Online", "Saves", "Mods", "System"};
 
 // The 3DS buttons the controls page lists, in the order of the page (the shell's settings are key_<lower case name> and
 // pad_<lower case name>).
@@ -303,7 +308,7 @@ inline std::string Lower(std::string s) {
 }
 
 struct Item {
-    enum Kind { Info, Choice, Action, Text, Link };
+    enum Kind { Info, Group, Choice, Action, Text, Link };
     Kind kind = Info;
     std::string id;  // what keeps the selection on the same item when the rows around it change
     std::string label, value;
@@ -324,20 +329,15 @@ struct Item {
     bool restart = false;             // the change waits for a restart
     std::function<void(float)> set_frac;  // a slider set by the mouse
     std::function<void()> erase;      // Backspace or Delete on the row (a backup to delete)
-    bool Selectable() const { return kind != Info; }
+    std::vector<std::string> options;
+    std::function<void(int)> pick_option;
+    int option = -1;
+    bool Selectable() const { return kind != Info && kind != Group; }
 };
 
 // A text with its bytes outside ASCII (the font has none) made safe to show: a UTF-8 character becomes one '?'.
-inline std::string Plain(const std::string& in) {
-    std::string out;
-    for (std::size_t i = 0; i < in.size(); ++i) {
-        const unsigned char c = static_cast<unsigned char>(in[i]);
-        if (c < 0x80) {
-            out.push_back(c < 0x20 ? ' ' : static_cast<char>(c));
-        } else if (c >= 0xC0) {
-            out.push_back('?');
-        }  // (continuation bytes belong to the '?')
-    }
+inline std::string Plain(std::string out) {
+    for (char& c : out) if (static_cast<unsigned char>(c) < 0x20) c = ' ';
     return out;
 }
 
@@ -383,7 +383,6 @@ public:
     void ShowImport(SDL_Window* window) {
         window_ = window;
         open = true;
-        confirm_.clear();
         SetPage(Page::Import);
     }
 
@@ -398,7 +397,10 @@ public:
 
     void Toggle(SDL_Window* window) {
         open = !open;
-        if (!open) EndEdit(window, false);
+        if (!open) {
+            EndEdit(window, false);
+            CancelInteraction();
+        }
         dirty_ = true;
     }
 
@@ -411,7 +413,14 @@ public:
     //    value; on a field, it starts typing), a click on a tab changes the page, the right button goes back, the wheel moves.
     void OnEvent(const SDL_Event& e, SDL_Window* window) {
         window_ = window;
+        if (e.type == SDL_EVENT_WINDOW_FOCUS_LOST || e.type == SDL_EVENT_GAMEPAD_REMOVED) {
+            if (open) EndEdit(window, false);
+            CancelInteraction();
+            dirty_ = true;
+            return;
+        }
         if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat && e.key.key == SDLK_F1) {
+            input_ = Input::Keyboard;
             Toggle(window);
             return;
         }
@@ -450,35 +459,52 @@ public:
             if (e.gbutton.button == SDL_GAMEPAD_BUTTON_DPAD_LEFT || e.gbutton.button == SDL_GAMEPAD_BUTTON_DPAD_RIGHT) dpad_change_ = 0;
             return;
         }
-        if (e.type == SDL_EVENT_MOUSE_BUTTON_UP && e.button.button == SDL_BUTTON_LEFT) {
-            drag_ = -1;
-            return;
-        }
         if (!open) return;
+        if (e.type == SDL_EVENT_KEY_DOWN) SetInput(Input::Keyboard);
+        if (e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) UsePad(e.gbutton.which);
         if (capture_ >= 0 && Capture(e)) return;
         if (e.type == SDL_EVENT_TEXT_INPUT && edit_ != nullptr) {
-            for (const char* p = e.text.text; *p; ++p) {
-                if (edit_->size() < edit_max_ && static_cast<unsigned char>(*p) >= 0x20 && static_cast<unsigned char>(*p) < 0x7F) edit_->push_back(*p);
-            }
-            dirty_ = true;
+            InsertText(e.text.text);
+            return;
+        }
+        if (e.type == SDL_EVENT_KEY_DOWN && edit_ && (e.key.mod & SDL_KMOD_CTRL) != 0 && e.key.key == SDLK_V) {
+            char* clipboard = SDL_GetClipboardText();
+            if (clipboard) { InsertText(clipboard); SDL_free(clipboard); }
             return;
         }
         Act act;
         switch (e.type) {
         case SDL_EVENT_KEY_DOWN:
             switch (e.key.key) {
+            case SDLK_TAB:
+                if (page_ == Page::Items && edit_ == nullptr && !e.key.repeat) {
+                    FocusPicker(0);
+                    BeginEdit(window, TextField("Search item", &item_search_, 24));
+                    dirty_ = true;
+                }
+                return;
             case SDLK_UP: act.move = -1; break;
             case SDLK_DOWN: act.move = 1; break;
             case SDLK_LEFT: act.change = -1; break;
             case SDLK_RIGHT: act.change = 1; break;
-            case SDLK_PAGEUP: act.move = -5; break;
-            case SDLK_PAGEDOWN: act.move = 5; break;
+            case SDLK_PAGEUP:
+            case SDLK_PAGEDOWN: {
+                const int direction = e.key.key == SDLK_PAGEUP ? -1 : 1;
+                if (modal_.options.empty() && GroupNames().size() > 1) act.group_step = direction;
+                else act.move = direction * 5;
+                break;
+            }
+            case SDLK_HOME: if (edit_) { edit_caret_ = 0; dirty_ = true; } return;
+            case SDLK_END: if (edit_) { edit_caret_ = edit_->size(); dirty_ = true; } return;
             case SDLK_Q: act.tab_step = -1; break;
             case SDLK_E: act.tab_step = 1; break;
+            case SDLK_LEFTBRACKET: act.group_step = -1; break;
+            case SDLK_RIGHTBRACKET: act.group_step = 1; break;
             case SDLK_RETURN:
             case SDLK_KP_ENTER: act.enter = !e.key.repeat; break;
             case SDLK_ESCAPE: act.back = !e.key.repeat; break;
             case SDLK_BACKSPACE: act.erase = true; break;
+            case SDLK_DELETE: act.delete_forward = true; break;
             default: return;
             }
             break;
@@ -493,24 +519,57 @@ public:
             case SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER: act.tab_step = 1; break;
             case SDL_GAMEPAD_BUTTON_SOUTH: act.enter = true; break;
             case SDL_GAMEPAD_BUTTON_EAST: act.back = true; break;
-            case SDL_GAMEPAD_BUTTON_START: Toggle(window); return;
+            case SDL_GAMEPAD_BUTTON_WEST:
+                if (search_keyboard_) PressSearchKey(43, window);
+                else if (page_ == Page::Items) OpenSearchKeyboard(window);
+                return;
+            case SDL_GAMEPAD_BUTTON_NORTH:
+                if (search_keyboard_) PressSearchKey(40, window);
+                else if (page_ == Page::Items) {
+                    item_count_ = item_count_ == 99 ? 1 : 99;
+                    dirty_ = true;
+                    Tick(true);
+                }
+                return;
+            case SDL_GAMEPAD_BUTTON_BACK:
+                if (search_keyboard_) FinishPickerSearch(window, false);
+                return;
+            case SDL_GAMEPAD_BUTTON_START:
+                if (search_keyboard_) FinishPickerSearch(window, true);
+                else Toggle(window);
+                return;
             default: return;
             }
             if (act.move != 0 || act.change != 0) next_repeat_ms_ = SDL_GetTicks() + 380;
             break;
         case SDL_EVENT_GAMEPAD_AXIS_MOTION: {  // the left stick, like the D-pad (it repeats while held)
+            if (e.gaxis.axis == SDL_GAMEPAD_AXIS_LEFT_TRIGGER || e.gaxis.axis == SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) {
+                const int index = e.gaxis.axis == SDL_GAMEPAD_AXIS_LEFT_TRIGGER ? 0 : 1;
+                if (e.gaxis.value < 8000) trigger_pressed_[index] = false;
+                if (e.gaxis.value < 18000 || trigger_pressed_[index]) return;
+                trigger_pressed_[index] = true;
+                UsePad(e.gaxis.which);
+                act.group_step = index == 0 ? -1 : 1;
+                break;
+            }
             if (e.gaxis.axis != SDL_GAMEPAD_AXIS_LEFTX && e.gaxis.axis != SDL_GAMEPAD_AXIS_LEFTY) return;
             const int dir = e.gaxis.value > 16000 ? 1 : (e.gaxis.value < -16000 ? -1 : 0);
             int& held = e.gaxis.axis == SDL_GAMEPAD_AXIS_LEFTY ? stick_move_ : stick_change_;
             if (dir == held) return;
             held = dir;
             if (dir == 0) return;
+            UsePad(e.gaxis.which);
             act.pad = true;
             (e.gaxis.axis == SDL_GAMEPAD_AXIS_LEFTY ? act.move : act.change) = dir;
             next_repeat_ms_ = SDL_GetTicks() + 380;
             break;
         }
         case SDL_EVENT_MOUSE_MOTION: {
+            if (std::fabs(e.motion.xrel) + std::fabs(e.motion.yrel) >= 2.0f) SetInput(Input::Mouse);
+            if (scroll_drag_ && (e.motion.state & SDL_BUTTON_LMASK)) {
+                ScrollTo(window, e.motion.y);
+                return;
+            }
             const Hit hit = HitTest(window, e.motion.x, e.motion.y);
             const int tab = hit.kind == Hit::Tab ? hit.index : -1;
             const int row = hit.kind == Hit::Row ? hit.index : -1;
@@ -522,31 +581,28 @@ public:
             if (drag_ >= 0 && (e.motion.state & SDL_BUTTON_LMASK)) {  // a slider being dragged
                 act.hit = drag_;
                 act.slider = SliderFraction(window, e.motion.x, drag_);
-            } else if (hit.kind == Hit::Row) {
-                act.hit = hit.index;
-                act.hover = true;
             } else {
                 return;
             }
             break;
         }
         case SDL_EVENT_MOUSE_BUTTON_DOWN:
+            SetInput(Input::Mouse);
             if (e.button.button == SDL_BUTTON_RIGHT || e.button.button == SDL_BUTTON_X1) {
                 act.back = true;
             } else if (e.button.button == SDL_BUTTON_LEFT) {
                 const Hit hit = HitTest(window, e.button.x, e.button.y);
-                if (edit_ != nullptr) EndEdit(window, true);
-                if (hit.kind == Hit::Tab) {
-                    act.tab = hit.index;
-                } else if (hit.kind == Hit::Row) {
+                if (hit.kind == Hit::Scroll) {
+                    scroll_drag_ = true;
+                    ScrollTo(window, e.button.y);
+                    return;
+                }
+                pressed_mouse_ = hit;
+                pressed_clicks_ = e.button.clicks;
+                if (hit.kind == Hit::Row && hit.frac >= 0.0f) {
                     act.hit = hit.index;
-                    act.zone = hit.zone;
-                    if (hit.frac >= 0.0f) {
-                        act.slider = hit.frac;
-                        drag_ = hit.index;
-                    } else {
-                        act.enter = true;
-                    }
+                    act.slider = hit.frac;
+                    drag_ = hit.index;
                 } else {
                     return;
                 }
@@ -554,18 +610,46 @@ public:
                 return;
             }
             break;
+        case SDL_EVENT_MOUSE_BUTTON_UP: {
+            if (e.button.button != SDL_BUTTON_LEFT) return;
+            if (std::exchange(scroll_drag_, false)) return;
+            const Hit hit = HitTest(window, e.button.x, e.button.y);
+            const Hit pressed = std::exchange(pressed_mouse_, {});
+            if (std::exchange(drag_, -1) >= 0 || hit.kind != pressed.kind || hit.index != pressed.index ||
+                hit.id != pressed.id || hit.zone != pressed.zone || hit.activate != pressed.activate) return;
+            if (edit_ != nullptr && !search_keyboard_ && hit.kind != Hit::None) EndEdit(window, true);
+            if (hit.kind == Hit::Tab) act.tab = hit.index;
+            else if (hit.kind == Hit::Group) act.group = hit.index;
+            else if (hit.kind == Hit::Modal) { act.modal_hit = hit.index; act.enter = true; }
+            else if (hit.kind == Hit::Keyboard) { act.keyboard_hit = hit.index; act.enter = true; }
+            else if (hit.kind == Hit::Row) {
+                act.hit = hit.index;
+                act.id = hit.id;
+                act.zone = hit.zone;
+                act.click = true;
+                act.double_click = pressed_clicks_ >= 2;
+                act.enter = hit.activate;
+            } else return;
+            break;
+        }
         case SDL_EVENT_MOUSE_WHEEL: {
+            SetInput(Input::Mouse);
+            if (search_keyboard_) return;
+            if (!modal_.options.empty()) {
+                act.move = e.wheel.y > 0 ? -1 : e.wheel.y < 0 ? 1 : 0;
+                break;
+            }
             // MODIFIED: the wheel scrolls the list (one row a notch, the fractions of a smooth wheel or a touchpad added up) without
             // moving the marked row; any key or pad move goes back to following the marked row.
             wheel_rows_ += e.wheel.y;
             const int wheel_step = static_cast<int>(wheel_rows_);
             if (wheel_step == 0) return;
             wheel_rows_ -= static_cast<float>(wheel_step);
-            const int total = static_cast<int>(view_.rows.size());
+            const int total = static_cast<int>(view_.rows.size()) - ListStart();
             float density = 1.0f;
             const Layout l = CurrentLayout(window, &density);
             int first = 0, fit = 1;
-            WindowOf(l, view_.rows.size(), view_.sel, &first, &fit, scroll_);
+            VisibleRows(l, &first, &fit, scroll_);
             if (total <= fit) return;
             scroll_ = std::clamp(first - wheel_step, 0, total - fit);
             hover_row_ = -1;
@@ -581,7 +665,7 @@ public:
     // Once per loop, on the main thread. True when the picture of the menu changed.
     bool Update() {
         const auto now = std::chrono::steady_clock::now();
-        if (open && window_ != nullptr) {  // D-pad and stick held: repeat
+        if (open && window_ != nullptr && input_ == Input::Pad) {  // D-pad and stick held: repeat
             const int move = dpad_move_ != 0 ? dpad_move_ : stick_move_;
             const int change = dpad_change_ != 0 ? dpad_change_ : stick_change_;
             const Uint64 ticks = SDL_GetTicks();
@@ -609,28 +693,116 @@ public:
     }
 
 private:
+    enum class Input { Mouse, Keyboard, Pad };
+    Input input_ = Input::Keyboard;
+    SDL_GamepadType input_pad_ = SDL_GAMEPAD_TYPE_UNKNOWN;
+    void SetInput(Input input) {
+        if (input_ != input) { input_ = input; dirty_ = true; }
+    }
+    void UsePad(SDL_JoystickID id) {
+        const auto type = SDL_GetGamepadTypeForID(id);
+        if (type != input_pad_) { input_pad_ = type; dirty_ = true; }
+        SetInput(Input::Pad);
+    }
+    void Tick(bool change = false) { if (host_.tick) host_.tick(change); }
+
     struct Act {
         int move = 0, change = 0;
         int tab = -1, tab_step = 0;    // a page chosen by name (the mouse) or stepped to (LB, RB, Q, E)
+        int group = -1, group_step = 0, modal_hit = -1;
+        int keyboard_hit = -1;
         int hit = -1, zone = 0;        // an item under the mouse, and its arrow (-1 left, 1 right)
+        std::string id;
         float slider = -1.0f;          // a slider set by the mouse
         bool enter = false, back = false, erase = false, pad = false, hover = false;
+        bool delete_forward = false;
+        bool click = false, double_click = false;
     };
 
     // What is under a point of the window (in window units): a tab, or a row (as an index of the page's items).
     struct Hit {
-        enum Kind { None, Tab, Row } kind = None;
+        enum Kind { None, Tab, Group, Row, Modal, Scroll, Keyboard } kind = None;
         int index = -1;
         int zone = 0;
         float frac = -1.0f;  // a press on a slider's bar
+        bool activate = false;
+        std::string id;
     };
+    Hit pressed_mouse_;
+    bool scroll_drag_ = false;
+    Uint8 pressed_clicks_ = 0;
+    bool trigger_pressed_[2] = {};
+    bool search_keyboard_ = false;
+    int keyboard_page_ = 0, keyboard_selection_ = 14;
+    struct Modal {
+        std::string title, detail;
+        std::vector<std::string> options;
+        int selection = 0, current = -1;
+        std::function<void(int)> apply;
+    } modal_;
+
+    void CancelInteraction() {
+        modal_ = {};
+        search_keyboard_ = false;
+        capture_ = -1;
+        drag_ = -1;
+        scroll_drag_ = false;
+        pressed_mouse_ = {};
+        dpad_move_ = dpad_change_ = stick_move_ = stick_change_ = 0;
+        pad_held_ = 0;
+        std::fill(std::begin(pad_last_down_), std::end(pad_last_down_), 0);
+        trigger_pressed_[0] = trigger_pressed_[1] = false;
+    }
+    void Ask(const std::string& title, std::string detail, const std::string& action, std::function<void()> accept) {
+        modal_ = {Tr(title), std::move(detail), {Tr("Cancel"), Tr(action)}, 0, -1,
+                  [accept = std::move(accept)](int index) { if (index == 1) accept(); }};
+    }
+    void OpenChoice(const Item& item) {
+        modal_ = {Tr(item.label), {}, {}, std::max(0, item.option), item.option, item.pick_option};
+        for (const std::string& option : item.options) {
+            Item display;
+            display.id = item.id;
+            display.value = option;
+            modal_.options.push_back(Shown(display, std::atoi(host_.value("scale_auto").c_str())));
+        }
+    }
+    void HandleModal(const Act& act) {
+        if (act.back) { modal_ = {}; return; }
+        const int max = static_cast<int>(modal_.options.size()) - 1;
+        const int old = modal_.selection;
+        modal_.selection = std::clamp(act.modal_hit >= 0 ? act.modal_hit : old + (act.move ? act.move : act.change), 0, max);
+        if (act.enter) {
+            auto chosen = std::exchange(modal_, {});
+            if (chosen.apply) chosen.apply(chosen.selection);
+            Tick(true);
+        } else if (old != modal_.selection) Tick();
+    }
 
     // The pixel size of the window and the layout the drawing uses in it.
     Layout CurrentLayout(SDL_Window* window, float* density) const {
         int w = 0, h = 0;
         SDL_GetWindowSizeInPixels(window, &w, &h);
         *density = SDL_GetWindowPixelDensity(window);
-        return LayoutOf(static_cast<float>(w), static_cast<float>(h));
+        return view_.picker ? LayoutOf(static_cast<float>(w), static_cast<float>(h), true)
+                            : SettingsLayoutOf(static_cast<float>(w), static_cast<float>(h));
+    }
+
+    int ListStart() const { return view_.picker ? kPickerControls : 0; }
+    void VisibleRows(const Layout& l, int* first, int* fit, int scroll) const {
+        const int offset = ListStart();
+        const int total = std::max(0, static_cast<int>(view_.rows.size()) - offset);
+        WindowOf(l, total, std::max(0, view_.sel - offset), first, fit, scroll);
+    }
+    void ScrollTo(SDL_Window* window, float y) {
+        float density = 1.0f;
+        const Layout l = CurrentLayout(window, &density);
+        int first = 0, fit = 1;
+        VisibleRows(l, &first, &fit, scroll_);
+        const int max = std::max(0, static_cast<int>(view_.rows.size()) - ListStart() - fit);
+        const float fraction = std::clamp((y * density - l.rows.y0) / std::max(1.0f, l.rows.H()), 0.0f, 1.0f);
+        scroll_ = static_cast<int>(std::lround(max * fraction));
+        hover_row_ = -1;
+        dirty_ = true;
     }
 
     Hit HitTest(SDL_Window* window, float x, float y) const {
@@ -638,30 +810,69 @@ private:
         float density = 1.0f;
         const Layout l = CurrentLayout(window, &density);
         const float px = x * density, py = y * density;
-        if (l.tabs.Contains(px, py) && !view_.tabs.empty()) {
-            hit.kind = Hit::Tab;
-            hit.index = std::clamp(static_cast<int>((px - l.tabs.x0) / (l.tabs.W() / static_cast<float>(view_.tabs.size()))), 0,
-                                   static_cast<int>(view_.tabs.size()) - 1);
+        if (search_keyboard_) {
+            const auto keyboard = SearchKeyboardOf(l.panel.x0 + l.panel.x1, l.panel.y0 + l.panel.y1);
+            for (int i = 0; i < kSearchKeyCount; ++i) if (keyboard.Key(i).Contains(px, py)) {
+                hit.kind = Hit::Keyboard;
+                hit.index = i;
+                return hit;
+            }
             return hit;
+        }
+        if (!modal_.options.empty()) {
+            const auto modal = ModalOf(l, static_cast<int>(modal_.options.size()), modal_.selection);
+            for (int i = 0; i < modal.count; ++i) if (modal.Row(i).Contains(px, py)) {
+                hit.kind = Hit::Modal;
+                hit.index = modal.first + i;
+                return hit;
+            }
+            return hit;
+        }
+        if (view_.picker) {
+            for (int i = 0; i < kPickerControls; ++i) {
+                const Rect rect = PickerControl(l, i);
+                if (!rect.Contains(px, py)) continue;
+                hit.kind = Hit::Row;
+                hit.index = i;
+                hit.activate = true;
+                if (i < static_cast<int>(view_.rows.size())) hit.id = view_.rows[i].id;
+                if (i == 2 || (i == 1 && std::min(px - rect.x0, rect.x1 - px) < 28.0f * l.u)) {
+                    hit.zone = px < (rect.x0 + rect.x1) / 2 ? -1 : 1;
+                }
+                return hit;
+            }
+        } else {
+            for (int i = 0; i < static_cast<int>(view_.tabs.size()); ++i) if (SectionRect(l, i).Contains(px, py)) {
+                hit.kind = Hit::Tab; hit.index = i; return hit;
+            }
+            for (int i = 0; i < static_cast<int>(view_.groups.size()); ++i) if (GroupRect(l, i, static_cast<int>(view_.groups.size())).Contains(px, py)) {
+                hit.kind = Hit::Group; hit.index = i; return hit;
+            }
         }
         if (!l.rows.Contains(px, py)) return hit;
         int first = 0, fit = 1;
-        WindowOf(l, view_.rows.size(), view_.sel, &first, &fit, view_.scroll);
+        VisibleRows(l, &first, &fit, view_.scroll);
+        if (static_cast<int>(view_.rows.size()) - ListStart() > fit && px >= l.rows.x1 - 9 * l.u) {
+            hit.kind = Hit::Scroll;
+            return hit;
+        }
         const int slot = static_cast<int>((py - l.rows.y0) / l.row_h);
-        const int index = first + slot;
+        const int index = ListStart() + first + slot;
         if (slot < 0 || slot >= fit || index < 0 || index >= static_cast<int>(view_.rows.size())) return hit;
         const ViewRow& row = view_.rows[static_cast<std::size_t>(index)];
-        if (row.kind == ViewRow::Info) return hit;
+        if (row.kind == ViewRow::Info || !row.enabled) return hit;
         hit.kind = Hit::Row;
         hit.index = index;
+        hit.id = row.id;
+        if (view_.picker) { hit.activate = true; return hit; }
         const float u = l.u;
-        const float value_left = l.rows.x0 + l.rows.W() * 0.50f, value_right = l.rows.x1 - 18.0f * u;
-        if (row.kind == ViewRow::Choice) {
-            if (std::fabs(px - (value_left + 12 * u)) < 22 * u) hit.zone = -1;
-            else if (std::fabs(px - (value_right - 12 * u)) < 22 * u) hit.zone = 1;
-        } else if (row.kind == ViewRow::Slider) {
-            const float bar_x0 = value_left, bar_x1 = value_right - 74.0f * u - 12.0f * u;
-            if (px >= bar_x0 - 10 * u && px <= bar_x1 + 10 * u) hit.frac = std::clamp((px - bar_x0) / std::max(1.0f, bar_x1 - bar_x0), 0.0f, 1.0f);
+        const float top = l.rows.y0 + slot * l.row_h;
+        const Rect control = RowControl(l, {l.rows.x0, top, l.rows.x1 - 9 * u, top + l.row_h}, row.kind);
+        hit.activate = control.Contains(px, py) || row.kind == ViewRow::Room;
+        if (row.kind == ViewRow::Slider && hit.activate) {
+            const Rect track = SliderTrack(l, control);
+            if (px >= track.x0 - 5 * u && px <= track.x1 + 5 * u) hit.frac = std::clamp((px - track.x0) / std::max(1.0f, track.W()), 0.0f, 1.0f);
+            hit.activate = false;
         }
         return hit;
     }
@@ -670,54 +881,118 @@ private:
         float density = 1.0f;
         const Layout l = CurrentLayout(window, &density);
         (void)row;
-        const float u = l.u;
-        const float bar_x0 = l.rows.x0 + l.rows.W() * 0.50f, bar_x1 = l.rows.x1 - 18.0f * u - 74.0f * u - 12.0f * u;
-        return std::clamp((x * density - bar_x0) / std::max(1.0f, bar_x1 - bar_x0), 0.0f, 1.0f);
+        const Rect rows{l.rows.x0, l.rows.y0, l.rows.x1 - 9 * l.u, l.rows.y1};
+        const Rect track = SliderTrack(l, RowControl(l, rows, ViewRow::Slider));
+        return std::clamp((x * density - track.x0) / std::max(1.0f, track.W()), 0.0f, 1.0f);
     }
 
     void SetPage(Page page) {
+        if (edit_ != nullptr) EndEdit(window_, false);
+        search_keyboard_ = false;
+        modal_ = {};
+        capture_ = -1;
+        drag_ = -1;
+        scroll_drag_ = false;
+        pressed_mouse_ = {};
         page_ = page;
         scroll_ = -1;
         hover_row_ = -1;
+        message_.clear();
+        message_until_ = {};
         dirty_ = true;
     }
 
     void Do(const Act& a, SDL_Window* window) {
         dirty_ = true;
-        if (a.move != 0 || a.change != 0 || a.enter || a.tab >= 0) scroll_ = -1;
+        if (search_keyboard_) { HandleSearchKeyboard(a, window); return; }
+        if (!modal_.options.empty()) { HandleModal(a); return; }
+        if (page_ == Page::Items) {
+            if (a.tab_step != 0) { ChangePickerQuantity(a.tab_step); return; }
+            if (a.group_step != 0) {
+                const int target = a.group_step > 0 ? 1 : 0;
+                if (target != item_to_) { item_to_ = target; Tick(true); }
+                return;
+            }
+            if (a.pad && edit_ == &item_search_) {
+                if (a.enter) { OpenSearchKeyboard(window); return; }
+                if (a.move || a.change || a.back) EndEdit(window, true);
+            }
+        }
+        if (!a.click && (a.move != 0 || a.change != 0 || a.enter || a.tab >= 0)) scroll_ = -1;
         if (edit_ != nullptr) {  // typing into a field
             static const std::string kLetters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 .:-_";
+            const auto erase_char = [&] {
+                std::size_t last = edit_->size() - 1;
+                while (last > 0 && (static_cast<unsigned char>((*edit_)[last]) & 0xC0) == 0x80) --last;
+                edit_->resize(last);
+            };
             if (a.pad) {
                 if (a.move != 0 && !edit_->empty()) {  // the last letter, one step through the list
                     const std::size_t at = kLetters.find(edit_->back());
                     const int n = static_cast<int>(kLetters.size());
                     const int next = at == std::string::npos ? 0 : (static_cast<int>(at) - a.move + n) % n;
-                    edit_->back() = kLetters[static_cast<std::size_t>(next)];
+                    erase_char();
+                    edit_->push_back(kLetters[static_cast<std::size_t>(next)]);
                 } else if (a.change > 0 && edit_->size() < edit_max_) {
                     edit_->push_back(edit_->empty() || std::isdigit(static_cast<unsigned char>(edit_->back())) ? '1' : 'a');
                 } else if (a.change < 0 && !edit_->empty()) {
-                    edit_->pop_back();
+                    erase_char();
                 } else if (a.move != 0 && edit_->empty() && edit_->size() < edit_max_) {
                     edit_->push_back('a');
                 }
-            } else if (a.erase && !edit_->empty()) {
-                edit_->pop_back();
+                edit_caret_ = edit_->size();
+            } else {
+                if (a.change < 0) edit_caret_ = PreviousCharacter(*edit_, edit_caret_);
+                if (a.change > 0) edit_caret_ = NextCharacter(*edit_, edit_caret_);
+                if (a.erase && edit_caret_ > 0) {
+                    const auto previous = PreviousCharacter(*edit_, edit_caret_);
+                    edit_->erase(previous, edit_caret_ - previous);
+                    edit_caret_ = previous;
+                    SearchChanged();
+                }
+                if (a.delete_forward && edit_caret_ < edit_->size()) {
+                    edit_->erase(edit_caret_, NextCharacter(*edit_, edit_caret_) - edit_caret_);
+                    SearchChanged();
+                }
             }
-            if (a.enter) EndEdit(window, true);
-            if (a.back) EndEdit(window, false);
+            if (page_ == Page::Items && edit_ == &item_search_ && (a.enter || (!a.pad && a.move > 0))) {
+                FinishPickerSearch(window, true);
+            } else if (a.enter) EndEdit(window, true);
+            if (a.back) {
+                EndEdit(window, false);
+                if (page_ == Page::Items) SetPage(Page::Mods);
+            }
             return;
         }
         if (a.tab >= 0) {  // a tab clicked
-            SetPage(static_cast<Page>(std::clamp(a.tab, 0, kTabCount - 1)));
+            SetPage(kPages[std::clamp(a.tab, 0, kTabCount - 1)]);
+            Tick(true);
             return;
         }
         if (a.tab_step != 0) {  // LB, RB, Q, E
-            SetPage(static_cast<Page>((TabOf(page_) + a.tab_step + kTabCount) % kTabCount));
+            SetPage(kPages[(TabOf(page_) + a.tab_step + kTabCount) % kTabCount]);
+            Tick(true);
+            return;
+        }
+        if (a.group >= 0 || a.group_step != 0) {
+            const int count = static_cast<int>(GroupNames().size());
+            auto& group = group_[static_cast<int>(page_)];
+            if (count > 1) {
+                const int next = a.group >= 0 ? std::clamp(a.group, 0, count - 1) : (group + a.group_step + count) % count;
+                if (next != group) {
+                    group = next;
+                    sel_[static_cast<int>(page_)] = 0;
+                    sel_id_[static_cast<int>(page_)].clear();
+                    SetPage(page_);
+                    Tick(true);
+                }
+            }
             return;
         }
         std::vector<Item> items = Build();
         int& sel = sel_[static_cast<int>(page_)];
         SyncSelection(items);
+        const int previous_selection = sel;
         const auto clamp_to_item = [&] {
             sel = std::clamp(sel, 0, std::max(0, static_cast<int>(items.size()) - 1));
             if (!items.empty()) sel_id_[static_cast<int>(page_)] = items[static_cast<std::size_t>(sel)].id;
@@ -727,15 +1002,20 @@ private:
             float density = 1.0f;
             const Layout l = CurrentLayout(window, &density);
             int first = 0, fit = 1;
-            WindowOf(l, view_.rows.size(), view_.sel, &first, &fit, -1);
+            VisibleRows(l, &first, &fit, -1);
             scroll_ = first;
         }
         if (a.hit >= 0) {  // the mouse: the row under it
             if (a.hit >= static_cast<int>(items.size()) || !items[static_cast<std::size_t>(a.hit)].Selectable()) return;
+            if (!a.id.empty() && items[static_cast<std::size_t>(a.hit)].id != a.id) return;
             sel = a.hit;
             clamp_to_item();
             if (a.hover) return;
             Item& item = items[static_cast<std::size_t>(a.hit)];
+            if (page_ == Page::Items && a.hit >= kPickerControls && a.click) {
+                picker_item_ = std::atoi(item.id.c_str() + 5);
+                if (!a.double_click) return;
+            }
             if (a.slider >= 0.0f) {
                 if (item.set_frac) item.set_frac(a.slider);
                 return;
@@ -745,7 +1025,15 @@ private:
                 return;
             }
         }
-        if (a.move != 0 && !items.empty()) {
+        if (a.move != 0 && page_ == Page::Items && !items.empty()) {
+            std::vector<int> order{0};
+            for (int i = kPickerControls; i < static_cast<int>(items.size()); ++i)
+                if (items[i].Selectable()) order.push_back(i);
+            for (int i = 1; i < kPickerControls; ++i) order.push_back(i);
+            const int count = static_cast<int>(order.size());
+            const int at = static_cast<int>(std::find(order.begin(), order.end(), sel) - order.begin());
+            sel = order[((at + a.move) % count + count) % count];
+        } else if (a.move != 0 && !items.empty()) {
             const int dir = a.move < 0 ? -1 : 1;
             for (int steps = 0; steps < std::abs(a.move); ++steps) {
                 for (std::size_t tries = 0; tries < items.size(); ++tries) {
@@ -755,13 +1043,21 @@ private:
             }
         }
         clamp_to_item();
+        if (sel != previous_selection && (a.move != 0 || a.click)) Tick();
         if (!items.empty()) {
             Item& item = items[static_cast<std::size_t>(sel)];
+            if (page_ == Page::Items && item.id.starts_with("give_")) {
+                picker_item_ = std::atoi(item.id.c_str() + 5);
+                ChangePickerQuantity(a.change);
+            }
             if (a.change != 0 && item.change) item.change(a.change);
             if (a.erase && item.erase) item.erase();
             if (a.enter) {
                 if (item.kind == Item::Text) {
-                    BeginEdit(window, item);
+                    if (page_ == Page::Items && a.pad) OpenSearchKeyboard(window);
+                    else BeginEdit(window, item);
+                } else if (item.pick_option && !item.toggle && !item.slider) {
+                    OpenChoice(item);
                 } else if (item.act) {
                     item.act();
                 }
@@ -772,10 +1068,12 @@ private:
                 SetPage(Page::Saves);
             } else if (page_ == Page::Items) {
                 SetPage(Page::Mods);
-            } else if (page_ == Page::Rooms || page_ == Page::Password) {
+            } else if (page_ == Page::Password) {
+                SetPage(Page::Rooms);
+            } else if (page_ == Page::Rooms) {
                 SetPage(Page::Online);
             } else {
-                open = false;
+                Toggle(window);
             }
         }
     }
@@ -797,6 +1095,7 @@ private:
     Overlay& overlay_;
     Page page_ = Page::Graphics;
     int sel_[static_cast<int>(Page::Count)] = {};
+    int group_[static_cast<int>(Page::Count)] = {};
     std::string sel_id_[static_cast<int>(Page::Count)];
     bool dirty_ = true;
     std::chrono::steady_clock::time_point next_refresh_{};
@@ -807,7 +1106,7 @@ private:
     // the give-items page
     std::string item_search_, item_names_lang_;
     std::vector<std::pair<int, std::string>> item_names_;
-    int item_count_ = 0, item_to_ = 0;
+    int item_count_ = 1, item_to_ = 0, picker_item_ = -1;
 
     // online
     std::string nick_, addr_, password_, host_port_, host_password_, join_password_;
@@ -826,10 +1125,12 @@ private:
     std::string* edit_ = nullptr;
     std::string edit_backup_;
     std::size_t edit_max_ = 0;
+    std::size_t edit_caret_ = 0;
     std::function<void()> edit_done_;
 
     // Settings saved that only the next start takes: the menu lists them until the game is closed.
     std::vector<std::string> restart_;
+    std::map<std::string, std::string> restart_baseline_;
     void NeedRestart(const std::string& what) {
         if (std::find(restart_.begin(), restart_.end(), what) == restart_.end()) restart_.push_back(what);
         Say("Saved. This change applies the next time you start the game.");
@@ -852,8 +1153,32 @@ private:
         edit_ = item.target;
         edit_backup_ = *edit_;
         edit_max_ = item.max_length;
+        edit_caret_ = edit_->size();
         edit_done_ = item.done;
         SDL_StartTextInput(window);
+    }
+    static std::size_t PreviousCharacter(const std::string& text, std::size_t pos) {
+        if (pos > 0) --pos;
+        while (pos > 0 && (static_cast<unsigned char>(text[pos]) & 0xC0) == 0x80) --pos;
+        return pos;
+    }
+    static std::size_t NextCharacter(const std::string& text, std::size_t pos) {
+        if (pos < text.size()) ++pos;
+        while (pos < text.size() && (static_cast<unsigned char>(text[pos]) & 0xC0) == 0x80) ++pos;
+        return pos;
+    }
+    void SearchChanged() {
+        if (edit_ == &item_search_) { scroll_ = -1; picker_item_ = -1; }
+    }
+    void InsertText(const char* text) {
+        const std::string input = Plain(text);
+        std::size_t count = std::min(input.size(), edit_max_ - std::min(edit_max_, edit_->size()));
+        while (count > 0 && count < input.size() && (static_cast<unsigned char>(input[count]) & 0xC0) == 0x80) --count;
+        edit_->insert(edit_caret_, input, 0, count);
+        edit_caret_ += count;
+        SearchChanged();
+        if (count > 0 && search_keyboard_) Tick(true);
+        dirty_ = true;
     }
     void EndEdit(SDL_Window* window, bool accept) {
         if (edit_ == nullptr) return;
@@ -863,6 +1188,105 @@ private:
         edit_done_ = nullptr;
         SDL_StopTextInput(window);
         if (accept && done) done();
+    }
+    void FocusPicker(int choice) {
+        const int page = static_cast<int>(Page::Items);
+        sel_[page] = choice;
+        sel_id_[page].clear();
+        dirty_ = true;
+    }
+    void ChangePickerQuantity(int delta) {
+        const int next = std::clamp(item_count_ + delta, 1, 99);
+        if (next != item_count_) {
+            item_count_ = next;
+            Tick(true);
+        }
+    }
+    void OpenSearchKeyboard(SDL_Window* window) {
+        if (edit_ == nullptr) BeginEdit(window, TextField("Search item", &item_search_, 24));
+        edit_backup_ = item_search_;
+        search_keyboard_ = true;
+        keyboard_page_ = 0;
+        keyboard_selection_ = 14;
+        FocusPicker(0);
+        Tick(true);
+    }
+    void FinishPickerSearch(SDL_Window* window, bool accept) {
+        const bool on_screen = search_keyboard_;
+        EndEdit(window, accept);
+        search_keyboard_ = false;
+        scroll_ = -1;
+        picker_item_ = -1;
+        const auto items = accept ? Build() : std::vector<Item>{};
+        FocusPicker(static_cast<int>(items.size()) > kPickerControls && items[kPickerControls].Selectable() ? kPickerControls : 0);
+        if (on_screen) Tick(true);
+    }
+    static std::string SearchKeyText(int page, int index) {
+        static const char* const rows[][4] = {
+            {"1234567890", "qwertyuiop", "asdfghjklñ", "zxcvbnm,.-"},
+            {"1234567890", "QWERTYUIOP", "ASDFGHJKLÑ", "ZXCVBNM,.-"},
+            {"!?¡¿.,:;'\"", "áéíóúüàèçê", "ÁÉÍÓÚÜÀÈÇÊ", "()[]+-=*/_"},
+        };
+        const std::string row = rows[page][index / 10];
+        std::size_t pos = 0;
+        for (int i = 0; i < index % 10; ++i) pos = NextCharacter(row, pos);
+        return row.substr(pos, NextCharacter(row, pos) - pos);
+    }
+    void PressSearchKey(int key, SDL_Window* window) {
+        switch (key) {
+        case 40: keyboard_page_ = keyboard_page_ == 0 ? 1 : 0; break;
+        case 41: keyboard_page_ = keyboard_page_ == 2 ? 0 : 2; break;
+        case 42: InsertText(" "); return;
+        case 43:
+            if (edit_caret_ > 0) {
+                const auto prev = PreviousCharacter(item_search_, edit_caret_);
+                item_search_.erase(prev, edit_caret_ - prev);
+                edit_caret_ = prev;
+                SearchChanged();
+            }
+            break;
+        case 44: FinishPickerSearch(window, false); return;
+        case 45: FinishPickerSearch(window, true); return;
+        default:
+            const auto text = SearchKeyText(keyboard_page_, key);
+            InsertText(text.c_str());
+            if (keyboard_page_ == 1 && key / 10 != 0) keyboard_page_ = 0;
+            return;
+        }
+        dirty_ = true;
+        Tick(true);
+    }
+    void HandleSearchKeyboard(const Act& a, SDL_Window* window) {
+        if (a.back) { FinishPickerSearch(window, false); return; }
+        if (a.tab_step != 0 || a.group_step != 0) { PressSearchKey(41, window); return; }
+        if (a.erase || a.delete_forward) { PressSearchKey(43, window); return; }
+        if (a.keyboard_hit >= 0) keyboard_selection_ = a.keyboard_hit;
+        if (a.enter) {
+            PressSearchKey(a.pad || a.keyboard_hit >= 0 ? keyboard_selection_ : 45, window);
+            return;
+        }
+        int row = keyboard_selection_ / 10;
+        const int col = keyboard_selection_ % 10;
+        const int previous = keyboard_selection_;
+        if (a.move) {
+            float density = 1.0f;
+            const auto l = CurrentLayout(window, &density);
+            const auto keyboard = SearchKeyboardOf(l.panel.x0 + l.panel.x1, l.panel.y0 + l.panel.y1);
+            const auto center = [&](int key) {
+                const auto rect = keyboard.Key(key);
+                return (rect.x0 + rect.x1) / 2;
+            };
+            const float x = center(previous);
+            row = (row + (a.move > 0 ? 1 : 4)) % 5;
+            keyboard_selection_ = row * 10;
+            const int limit = std::min(kSearchKeyCount, (row + 1) * 10);
+            for (int key = row * 10 + 1; key < limit; ++key)
+                if (std::fabs(center(key) - x) < std::fabs(center(keyboard_selection_) - x)) keyboard_selection_ = key;
+        } else if (a.change) {
+            const int count = row == 4 ? 6 : 10;
+            keyboard_selection_ = row * 10 + (col + a.change + count) % count;
+        }
+        if (keyboard_selection_ != previous) Tick();
     }
 
     // ---- items -----------------------------------------------------------------------------------------------------------
@@ -893,9 +1317,24 @@ private:
         item.restart = restart;
         const std::string name = label;
         auto apply_at = [this, key, options, restart, restart_to_default, name](int next) {
-            host_.apply(key, options[static_cast<std::size_t>(next)]);
+            const auto& value = options[static_cast<std::size_t>(next)];
+            const auto previous = host_.value(key);
+            if (previous == value) return;
+            host_.apply(key, value);
             // a change that the running game can't take is saved and said to wait: nothing restarts by itself
-            if (restart || (restart_to_default && options[static_cast<std::size_t>(next)] == "default")) NeedRestart(name);
+            if (restart) {
+                const auto first = restart_baseline_.try_emplace(key, previous).first;
+                if (first->second == value) {
+                    std::erase(restart_, name);
+                    restart_baseline_.erase(first);
+                    Say("Saved.");
+                } else NeedRestart(name);
+            } else if (restart_to_default && value == "default") {
+                NeedRestart(name);
+            } else if (restart_to_default) {
+                std::erase(restart_, name);
+            }
+            Tick(true);
             dirty_ = true;
         };
         auto step = [apply_at, options, index, found](int dir) {
@@ -905,10 +1344,19 @@ private:
         item.change = step;
         item.act = [step] { step(1); };
         item.set_frac = [apply_at, options, index, found](float frac) {
-            const int n = static_cast<int>(options.size());
-            const int next = std::clamp(static_cast<int>(std::lround(frac * static_cast<float>(n - 1))), 0, n - 1);
+            const float from = std::strtof(options.front().c_str(), nullptr), to = std::strtof(options.back().c_str(), nullptr);
+            const float target = from + (to - from) * frac;
+            const auto nearest = std::min_element(options.begin(), options.end(), [&](const auto& a, const auto& b) {
+                return std::abs(std::strtof(a.c_str(), nullptr) - target) < std::abs(std::strtof(b.c_str(), nullptr) - target);
+            });
+            const int next = static_cast<int>(nearest - options.begin());
             if (next != static_cast<int>(found ? index : 0)) apply_at(next);
         };
+        if (!item.toggle && !item.slider) {
+            item.options = options;
+            item.option = found ? static_cast<int>(index) : -1;
+            item.pick_option = std::move(apply_at);
+        }
         return item;
     }
     static Item Info(const std::string& text, int color = 2) {
@@ -916,6 +1364,23 @@ private:
         item.label = text;
         item.color = color;
         return item;
+    }
+    static void NextGroup(std::vector<Item>& items) {
+        Item marker;
+        marker.kind = Item::Group;
+        items.push_back(std::move(marker));
+    }
+    std::vector<const char*> GroupNames() const {
+        switch (page_) {
+        case Page::Graphics: return {"Performance", "Screen", "HD textures", "Effects"};
+        case Page::Game: return {"Quality of life", "Hunting HUD", "Audio"};
+        case Page::Controls: return {"Bindings", "Shortcuts"};
+        case Page::Online: return {"Join", "Host"};
+        case Page::Saves: return {"Backups and restore", "Import"};
+        case Page::Mods: return {"Life and damage", "Items and cheats", "Installed"};
+        case Page::System: return {"Preferences"};
+        default: return {};
+        }
     }
     static Item Action(const std::string& label, std::function<void()> act, const std::string& cap = "Accept") {
         Item item;
@@ -1028,8 +1493,24 @@ private:
         std::vector<Item> items;
         switch (page_) {
         case Page::Graphics:
-            items.push_back(Choice("Fullscreen", "fullscreen", {"on", "off"}));
+            if (host_.value("graphics_backend_available") == "on") {
+                auto backend = Choice("Graphics backend", "graphics_backend", {"vulkan", "d3d12"}, true);
+                backend.help = Tr("Active: ") + host_.value("graphics_backend_active");
+                items.push_back(std::move(backend));
+            }
+            items.push_back(Choice("Internal resolution", "scale", {"auto", "1", "2", "3", "4", "5", "6", "7", "8"}, true));
+            items.push_back(Choice("Frame rate limit", "fps", {"default", "display", "30", "60", "82", "120", "180", "240", "300", "360", "unlimited"}));
             items.push_back(Choice("VSync", "vsync", {"on", "off"}));
+#ifdef C4U_FIDELITYFX_EXPERIMENT
+            if (host_.value("frame_generation_available") == "on") {
+                auto fg = Choice("FSR Frame Generation", "frame_generation", {"off", "on"}, true);
+                fg.help = Tr("Active at startup: ") + Tr(host_.value("frame_generation_active") == "on" ? "On" : "Off");
+                items.push_back(std::move(fg));
+            }
+#endif
+            items.push_back(Choice("FPS counter", "fps_counter", {"off", "on"}));
+            NextGroup(items);
+            items.push_back(Choice("Fullscreen", "fullscreen", {"on", "off"}));
             items.push_back(Choice("Screen layout", "mode", {"popup", "stacked", "overlay", "single", "side", "large"}));
             if (host_.value("mode") == "popup") {  // the top screen full, the touch screen over it when it is wanted
                 items.push_back(Choice("Touch screen shows", "touch_show", {"auto", "always", "hidden"}));
@@ -1038,20 +1519,17 @@ private:
             }
             items.push_back(Choice("Hide the help boxes", "hide_help", {"off", "on"}));
             items.push_back(Choice("Widescreen", "widescreen", {"off", "match", "16:9", "16:10", "21:9"}, true));
-            items.push_back(Choice("Internal resolution", "scale", {"auto", "1", "2", "3", "4", "5", "6", "7", "8"}, true));
-            if (host_.value("graphics_backend_available") == "on") {
-                items.push_back(Choice("Graphics backend", "graphics_backend", {"vulkan", "d3d12"}, true));
-            }
-#ifdef C4U_FIDELITYFX_EXPERIMENT
-            if (host_.value("frame_generation_available") == "on") {
-                items.push_back(Choice("FSR Frame Generation", "frame_generation", {"off", "on"}, true));
-            }
-#endif
 #ifndef C4U_NO_FSR  // (a diagnostic build has no FSR: not even the rows)
             items.push_back(Choice("Upscaler (AMD FSR 1.0)", "upscaler", {"off", "fsr"}));
             items.push_back(Choice("FSR quality", "fsr_quality", {"quality", "ultra", "balanced", "performance"}, true));
 #endif
+            NextGroup(items);
+            items.push_back(Choice("HD textures", "hd_textures", {"off", "on"}, true));
             items.push_back(Choice("HD texture size limit", "hd_texture_max", {"off", "4096", "2048", "1024", "512"}, true));
+            items.push_back(Action("Open the HD textures folder", [this] {
+                if (host_.action) Say(host_.action("open_textures"));
+            }, "Open"));
+            NextGroup(items);
             items.push_back(Choice("Anti-aliasing", "antialiasing", {"on", "off"}));
             items.push_back(Choice("Bloom", "bloom", {"on", "off"}));
             items.push_back(Choice("Motion blur", "motion_blur", {"on", "off"}));
@@ -1060,16 +1538,10 @@ private:
             items.push_back(Choice("Heat haze", "haze", {"on", "off"}));
             items.push_back(Choice("Dither", "dither", {"on", "off"}));
             items.push_back(Choice("Field of view", "fov", {"0.7", "0.8", "0.9", "1.0", "1.1", "1.2", "1.3", "1.4", "1.5"}));
-            items.push_back(Choice("FPS counter", "fps_counter", {"off", "on"}));
-            items.push_back(Action("Open the HD textures folder", [this] {
-                const std::string said = host_.action ? host_.action("open_textures") : "Not available";
-                NeedRestart("HD textures");
-                Say(Tr(said) + Tr(". Restart the game to load the packs."));
-            }, "Open"));
+            items.push_back(Choice("Particle effects", "effects", {"default", "on", "off"}, false, true));
             break;
         case Page::Game:
-            items.push_back(Choice("Frame rate limit", "fps", {"default", "display", "30", "60", "120", "180", "240", "300", "360", "unlimited"}));
-            items.push_back(Choice("Particle effects", "effects", {"default", "on", "off"}, false, true));
+            BuildGame(items);
             break;
         case Page::Controls:
             BuildControls(items);
@@ -1094,8 +1566,10 @@ private:
             break;
         case Page::System:
             items.push_back(Choice("Language", "language", {"auto", "en", "es"}));
-            items.push_back(Action("Resume the game", [this] { open = false; }, "Resume"));
-            items.push_back(Action("Quit the game", [this] { host_.quit(); }, "Quit"));
+            items.push_back(Action("Resume the game", [this] { Toggle(window_); }, "Resume"));
+            items.push_back(Action("Quit the game", [this] {
+                Ask("Quit the game?", "", "Quit", [this] { host_.quit(); });
+            }, "Quit"));
             items.push_back(Info("Every change is saved as soon as you make it."));
             items.push_back(Info("Open this menu with F1, or L3 + R3 on a controller."));
             break;
@@ -1114,6 +1588,15 @@ private:
         }
         default: break;
         }
+        auto begin = items.begin();
+        auto end = std::find_if(begin, items.end(), [](const Item& row) { return row.kind == Item::Group; });
+        for (int remaining = group_[static_cast<int>(page_)]; remaining > 0 && end != items.end(); --remaining) {
+            begin = end + 1;
+            end = std::find_if(begin, items.end(), [](const Item& row) { return row.kind == Item::Group; });
+        }
+        const auto begin_index = begin - items.begin();
+        items.erase(end, items.end());
+        items.erase(items.begin(), items.begin() + begin_index);
         for (Item& i : items) {
             if (i.help.empty()) i.help = HelpFor(i.id);
         }
@@ -1125,13 +1608,14 @@ private:
     int capture_ = -1;  // the button (an index of kBindNames) waiting for a key or a controller's button
 
     void BuildControls(std::vector<Item>& items) {
+        std::vector<Item> shortcuts;
         items.push_back(Info(capture_ >= 0 ? "Now press a key or a controller button.  Esc or the right mouse button cancels, Backspace puts it back."
                                            : "Enter on a button, then press the key or the controller's button you want for it.",
                              capture_ >= 0 ? 1 : 2));
-        items.push_back(Choice("Kick button", "kick", {"off", "ZL", "ZR", "L", "R"}));
-        items.push_back(Choice("Target camera button", "target", {"off", "ZL", "ZR", "L", "R"}));
-        items.push_back(Choice("End the wait after a quest", "skip_end", {"ZL+ZR", "L+R", "L+R+X", "L+R+Y", "START+L+R", "off"}));
-        items.push_back(Choice("Hold time to end the wait", "skip_end_hold", {"0.5", "1.0", "1.5", "2.0", "3.0", "4.0", "5.0"}));
+        shortcuts.push_back(Choice("Kick button", "kick", {"off", "ZL", "ZR", "L", "R"}));
+        shortcuts.push_back(Choice("Target camera button", "target", {"off", "ZL", "ZR", "L", "R"}));
+        shortcuts.push_back(Choice("End the wait after a quest", "skip_end", {"ZL+ZR", "L+R", "L+R+X", "L+R+Y", "START+L+R", "off"}));
+        shortcuts.push_back(Choice("Hold time to end the wait", "skip_end_hold", {"0.5", "1.0", "1.5", "2.0", "3.0", "4.0", "5.0"}));
         {   // MODIFIED: the skip control for cutscenes: a key and a controller button that also keep their own job in the game
             Item item;
             item.kind = Item::Action;
@@ -1145,7 +1629,7 @@ private:
                 dirty_ = true;
             };
             item.help = Tr("The key and the controller's button that tap the Skip button of a cutscene. They keep doing what they do in the game too.");
-            items.push_back(std::move(item));
+            shortcuts.push_back(std::move(item));
         }
         for (int i = 0; i < kBindCount; ++i) {
             Item item;
@@ -1163,10 +1647,14 @@ private:
             items.push_back(std::move(item));
         }
         items.push_back(Action("Put every control back as it was", [this] {
-            capture_ = -1;
-            if (host_.action) Say(host_.action("reset_controls"));
+            Ask("Reset controls?", "", "Reset", [this] {
+                capture_ = -1;
+                if (host_.action) Say(host_.action("reset_controls"));
+            });
         }, "Reset"));
         items.push_back(Info("The sticks: W A S D and the left stick (circle pad), O L K ; and the right stick (C-stick)."));
+        NextGroup(items);
+        for (Item& shortcut : shortcuts) items.push_back(std::move(shortcut));
         items.push_back(Info("F1 (the menu), F2, F3, F8 and F11 are the program's own keys."));
     }
 
@@ -1183,8 +1671,6 @@ private:
     }
 
     // ---- the saves page: backups of the hunter's saves, and putting one back (at the next start) ----
-    std::string confirm_;  // the backup (or "delete:" and the backup) waiting for its second Enter
-
     static std::vector<std::string> SplitLines(const std::string& text, char sep = '\n') {
         std::vector<std::string> out;
         std::size_t from = 0;
@@ -1206,8 +1692,7 @@ private:
         if (!pending.empty()) {
             items.push_back(Info(Tr("A restore is waiting: ") + pending + ". " + Tr("It is done the next time the game starts (the saves now are backed up first)."), 1));
             items.push_back(Action("Cancel the restore", [this] {
-                if (host_.action) host_.action("save_unstage");
-                Say("The restore was cancelled.");
+                if (host_.action) Say(host_.action("save_unstage"));
             }, "Cancel"));
         }
         {
@@ -1216,52 +1701,35 @@ private:
             items.push_back(item);
         }
         items.push_back(Choice("Back up automatically at start", "auto_backup", {"on", "off"}));
-        items.push_back(Action("Open the saves folder", [this] { if (host_.action) Say(host_.action("open_saves")); }, "Open"));
-        items.push_back(Action("Open the guild cards and quests folder", [this] { if (host_.action) Say(host_.action("open_extra")); }, "Open"));
-        items.push_back(Action("Import saves from a folder...", [this] { if (host_.action) Say(host_.action("import_pick")); }, "Choose"));
-        if (host_.action && !host_.action("import_pending").empty()) {
-            items.push_back(Info("Import ready. Restart the game to apply it.", 1));
-            items.push_back(Action("Cancel the import", [this] {
-                if (host_.action) host_.action("import_cancel");
-                Say("The import was cancelled.");
-            }, "Cancel"));
-        }
-        items.push_back(Action("Open the backups folder", [this] { if (host_.action) Say(host_.action("open_backups")); }, "Open"));
         const std::vector<std::string> backups = SplitLines(host_.action ? host_.action("save_list") : "");
         items.push_back(Info(backups.empty() ? "No backups yet."
-                                             : "Backups, newest first. Enter restores one; Backspace deletes it.", 2));
+                                             : "Backups, newest first.", 2));
         for (const std::string& line : backups) {  // name|stamp|label|MB
             const std::vector<std::string> f = SplitLines(line, '|');
             if (f.size() < 4) continue;
             const std::string name = f[0];
-            Item item;
-            item.kind = Item::Action;
-            item.room = true;
-            item.id = "backup_" + name;
-            item.label = f[1] + (f[2] == "-" ? "" : "  (" + Tr(f[2]) + ")");
-            item.value = f[3] + " MB";
-            item.color = confirm_ == name || confirm_ == "delete:" + name ? 1 : 0;
-            item.act = [this, name] {
-                if (confirm_ == name) {
-                    confirm_.clear();
-                    Say(host_.action ? host_.action("save_stage:" + name) : "");
-                } else {
-                    confirm_ = name;
-                    Say("Press Enter again to put this backup back the next time the game starts.");
-                }
-            };
-            item.erase = [this, name] {
-                if (confirm_ == "delete:" + name) {
-                    confirm_.clear();
-                    Say(host_.action ? host_.action("save_delete:" + name) : "");
-                } else {
-                    confirm_ = "delete:" + name;
-                    Say("Press Backspace again to delete this backup.");
-                }
-            };
-            item.help = Tr("A copy of your saves. Enter twice puts it back the next time the game starts (the saves now are backed up first). Backspace twice deletes it.");
-            items.push_back(std::move(item));
+            const std::string label = f[1] + (f[2] == "-" ? "" : " (" + Tr(f[2]) + ")");
+            auto restore = Action(label, [this, name, label] {
+                Ask("Restore backup?", label, "Restore", [this, name] { Say(host_.action ? host_.action("save_stage:" + name) : ""); });
+            }, "Restore");
+            restore.id = "backup_restore_" + name;
+            restore.help = f[3] + " MB. " + Tr("It is done the next time the game starts (the saves now are backed up first).");
+            items.push_back(std::move(restore));
+            auto remove = Action(label, [this, name, label] {
+                Ask("Delete backup?", label, "Delete", [this, name] { Say(host_.action ? host_.action("save_delete:" + name) : ""); });
+            }, "Delete");
+            remove.id = "backup_delete_" + name;
+            items.push_back(std::move(remove));
         }
+        items.push_back(Action("Open the backups folder", [this] { if (host_.action) Say(host_.action("open_backups")); }, "Open"));
+        NextGroup(items);
+        items.push_back(Action("Import saves from a folder...", [this] { if (host_.action) Say(host_.action("import_pick")); }, "Choose"));
+        if (host_.action && !host_.action("import_pending").empty()) {
+            items.push_back(Info("Import ready. Restart the game to apply it.", 1));
+            items.push_back(Action("Cancel the import", [this] { if (host_.action) Say(host_.action("import_cancel")); }, "Cancel"));
+        }
+        items.push_back(Action("Open the saves folder", [this] { if (host_.action) Say(host_.action("open_saves")); }, "Open"));
+        items.push_back(Action("Open the guild cards and quests folder", [this] { if (host_.action) Say(host_.action("open_extra")); }, "Open"));
     }
 
     // ---- the import page: what was found in the chosen folder -----------------------------------------------------------
@@ -1285,25 +1753,20 @@ private:
             std::string label = Tr(hunter ? "Hunter" : quests ? "Event and DLC quests only" : "Cards and quests");
             label += hunter ? ": " + f[4] : " (" + f[4] + ")";
             label += "  " + (f[3].size() >= 10 ? f[3].substr(5, 5) : f[3]);
-            Item row = Action(label, [this, index, why, hunter, quests] {
+            Item row = Action(label, [this, index, why, label, origin = f[5]] {
                 if (why == "no-system") {
                     Say("It can't be imported: the \"system\" file is not beside it.");
                 } else if (why == "no-extra") {
                     Say("It can't be imported yet: make your hunter and save once first.");
                 } else if (why == "incomplete") {
                     Say("It can't be imported: you have no cards or quests yet, so all 10 files are needed.");
-                } else if (confirm_ != "import:" + index) {
-                    confirm_ = "import:" + index;
-                    Say(hunter ? "This replaces your hunter saves. Press Enter again to confirm."
-                        : quests ? "Your downloaded quests are replaced by these; nothing else changes. Press Enter again to confirm."
-                                 : "Files with the same name are replaced. Press Enter again to confirm.");
                 } else {
-                    confirm_.clear();
-                    SayHost(host_.action ? host_.action("import_apply:" + index) : "");
+                    Ask("Import saves?", label + "\n" + origin, "Import", [this, index] {
+                        SayHost(host_.action ? host_.action("import_apply:" + index) : "");
+                    });
                 }
             }, "Import");
             row.id = "import_" + index;
-            row.color = confirm_ == "import:" + index ? 1 : 0;
             row.help = f[3] + "   " + Plain(f[5]);
             items.push_back(std::move(row));
         }
@@ -1368,76 +1831,61 @@ private:
     }
 
     void BuildItems(std::vector<Item>& items) {
-        constexpr std::size_t kShown = 12;
-        static const int kCounts[] = {1, 2, 3, 5, 10, 20, 50, 99};
         LoadItemNames();
-        items.push_back(Info("Cheat: your save keeps it. Back up first.", 2));
         items.push_back(TextField("Search item", &item_search_, 24));
-        items.push_back(Stepper("How many", &item_count_, {"1", "2", "3", "5", "10", "20", "50", "99"}));
-        items.push_back(Stepper("Put them in", &item_to_, {"Item box (village)", "Pouch (in a quest)"}));
-        if (item_names_.empty()) {
-            items.push_back(Info("No item names: type an item's number.", 1));
-        }
+        Item quantity;
+        quantity.kind = Item::Choice;
+        quantity.id = quantity.label = "How many";
+        quantity.value = std::to_string(item_count_);
+        quantity.change = [this](int delta) { item_count_ = std::clamp(item_count_ + delta, 1, 99); };
+        quantity.act = [this] { item_count_ = item_count_ == 99 ? 1 : 99; };
+        items.push_back(std::move(quantity));
+        items.push_back(Stepper("Put them in", &item_to_, {"Item box", "Pouch"}));
+        items.push_back(Action("Add", [this] { AddPickedItem(picker_item_); }, "Add"));
+        items.push_back(Action("Close", [this] { SetPage(Page::Mods); }, "Close"));
+
         const std::string wanted = Fold(item_search_);
-        if (wanted.empty()) {
-            items.push_back(Info("Search for a name or a number.", 1));
-            return;
+        int typed = 0;
+        if (!wanted.empty() && wanted.size() <= 6 && wanted.find_first_not_of("0123456789") == std::string::npos) {
+            typed = std::atoi(wanted.c_str());
         }
-        const bool number = wanted.find_first_not_of("0123456789") == std::string::npos;
-        const int typed = number ? std::atoi(wanted.c_str()) : 0;
         std::vector<std::pair<int, std::string>> found, inside;  // names that begin with it first
         for (const auto& [id, name] : item_names_) {
-            const std::size_t at = Fold(name).find(wanted);
-            if (number && id == typed) found.insert(found.begin(), {id, name});
+            const std::size_t at = wanted.empty() ? 0 : Fold(name).find(wanted);
+            if (typed == id && typed > 0) found.insert(found.begin(), {id, name});
             else if (at == 0) found.emplace_back(id, name);
             else if (at != std::string::npos) inside.emplace_back(id, name);
         }
         found.insert(found.end(), inside.begin(), inside.end());
         if (item_names_.empty() && typed > 0) found.emplace_back(typed, "item");
-        if (found.empty()) items.push_back(Info("No item has that name.", 1));
-        for (std::size_t i = 0; i < found.size() && i < kShown; ++i) {
-            const int id = found[i].first;
-            Item row = Action(found[i].second + "  #" + std::to_string(id), [this, id] {
-                if (!host_.action) return;
-                const std::string said = host_.action("give:" + std::to_string(id) + ":" + std::to_string(kCounts[item_count_]) +
-                                                      (item_to_ == 0 ? ":box" : ":pouch"));
-                if (!said.empty()) Say(said);
-            }, "Add");
+        if (std::none_of(found.begin(), found.end(), [this](const auto& item) { return item.first == picker_item_; })) {
+            picker_item_ = found.empty() ? -1 : found.front().first;
+        }
+        if (found.empty()) items.push_back(Info(item_names_.empty() ? "No item names: type an item's number." : "No item has that name.", 1));
+        for (const auto& [id, name] : found) {
+            Item row = Action(name, [this, id] { AddPickedItem(id); });
             row.id = "give_" + std::to_string(id);
-            row.help = Tr("Enter or A adds it, as many as chosen above, where chosen above.");
+            row.room = true;
+            row.value = "#" + std::to_string(id);
             items.push_back(std::move(row));
         }
-        if (found.size() > kShown) items.push_back(Info("There are more: type more of the name.", 1));
     }
 
-    // ---- the mods page: the folders of <user>\load\mods, on or off, in the order they are applied ----
-    void BuildMods(std::vector<Item>& items) {
-        const std::vector<std::string> mods = SplitLines(host_.action ? host_.action("mods_list") : "");  // name|flags|on
-        // the mods of this program itself (they read or change the game; none is a graphics option)
-        items.push_back(Info("Built-in mods: they live in the game while it runs.", 2));
-        items.push_back(Choice("Monster life bar (mod)", "monster_hp", {"off", "on"}));
-        items.push_back(Choice("   Life bar size", "monster_hp_size", Numbers(50, 200, 10)));
-        items.push_back(Choice("   Life bar position", "monster_hp_pos", {"right", "left", "middle"}));
-        items.push_back(Choice("   Percent of life on the bar", "monster_hp_percent", {"off", "on"}));
-        items.push_back(Choice("   Size and crown", "monster_size", {"off", "on"}));
-        items.push_back(Choice("   Part breaks", "monster_parts", {"off", "on"}));
-        items.push_back(Choice("Damage meter (mod)", "damage_meter", {"off", "on"}));
-        items.push_back(Info("Cheats: they change the game's memory. They can break an online hunt or your save: use them at your own risk.", 2));
-        items.push_back(Choice("Invincible (cheat)", "invincible", {"off", "on"}));
-        items.push_back(Choice("Infinite items (cheat)", "inf_items", {"off", "on"}));
-        items.push_back(Choice("Infinite sharpness (cheat)", "inf_sharpness", {"off", "on"}));
-        items.push_back(Choice("Damage multiplier (cheat)", "damage_mult", {"1", "1.5", "2", "3", "5", "10"}));
-        {
-            Item give = Action("Give items (cheat) >", [this] { SetPage(Page::Items); }, "Open");
-            give.help = Tr("A cheat: puts the item you choose in the item box (in a village) or in your pouch (in a quest). It changes the game's memory and your save keeps it: back up your saves first.");
-            items.push_back(std::move(give));
-        }
+    void AddPickedItem(int id) {
+        if (id < 0 || !host_.action) return;
+        const std::string said = host_.action("give:" + std::to_string(id) + ":" + std::to_string(item_count_) +
+                                              (item_to_ == 0 ? ":box" : ":pouch"));
+        if (!said.empty()) Say(said);
+    }
+
+    void BuildGame(std::vector<Item>& items) {
         items.push_back(Choice("Hold A to gather (comfort)", "qol_hold_gather", {"off", "on"}));
         items.push_back(Choice("Cancel the flex after a drink (comfort)", "qol_flex_cancel", {"off", "on"}));
         items.push_back(Choice("Cancel sharpening with B (comfort)", "qol_sharpen_cancel", {"off", "on"}));
         items.push_back(Choice("No time limit on the rewards (comfort)", "qol_rewards_no_limit", {"off", "on"}));
         items.push_back(Choice("Send all the rewards to the box (comfort)", "rewards_send_all", {"off", "on"}));
         items.push_back(Choice("Mark the key quests (comfort)", "key_quests", {"off", "on"}));
+        NextGroup(items);
         items.push_back(Choice("Hunting HUD size (mod)", "hud_scale", Numbers(40, 100, 5)));
         items.push_back(Choice("Adjust each HUD part", "hud_parts", {"off", "on"}));
         if (host_.value("hud_parts") == "on") {
@@ -1449,6 +1897,47 @@ private:
             items.push_back(Choice("   Target camera", "hud_scale_target", Numbers(40, 100, 5)));
             items.push_back(Choice("   Item bar", "hud_scale_items", Numbers(40, 100, 5)));
         }
+        NextGroup(items);
+        items.push_back(Choice("Volume", "volume", Numbers(0, 100, 5)));
+    }
+
+    void BuildMods(std::vector<Item>& items) {
+        const std::vector<std::string> mods = SplitLines(host_.action ? host_.action("mods_list") : "");  // name|flags|on
+        items.push_back(Choice("Monster life bar (mod)", "monster_hp", {"off", "on"}));
+        items.push_back(Choice("Damage meter (mod)", "damage_meter", {"off", "on"}));
+        items.push_back(Action("Move the panels", [this] {
+            if (host_.action) host_.action("move_panels");
+            Toggle(window_);
+        }, "Move"));
+        items.push_back(Action("Reset panel positions", [this] {
+            Ask("Reset panel positions?", "", "Reset", [this] {
+                if (host_.action) Say(host_.action("reset_panels"));
+            });
+        }, "Reset"));
+        if (host_.value("monster_hp") == "on" || host_.value("damage_meter") == "on") {
+            items.push_back(Choice("   Life bar size", "monster_hp_size", Numbers(50, 200, 10)));
+            items.push_back(Choice("   Life bar position", "monster_hp_pos", {"right", "left", "middle"}));
+        }
+        if (host_.value("monster_hp") == "on") {
+            items.push_back(Choice("   Percent of life on the bar", "monster_hp_percent", {"off", "on"}));
+            items.push_back(Choice("   Size and crown", "monster_size", {"off", "on"}));
+            items.push_back(Choice("   Part breaks", "monster_parts", {"off", "on"}));
+        }
+        NextGroup(items);
+        {
+            Item give = Action("Give items (cheat) >", [this] {
+                SetPage(Page::Items);
+                FocusPicker(0);
+                if (input_ != Input::Pad) BeginEdit(window_, TextField("Search item", &item_search_, 24));
+            }, "Open");
+            give.help = Tr("A cheat: puts the item you choose in the item box (in a village) or in your pouch (in a quest). It changes the game's memory and your save keeps it: back up your saves first.");
+            items.push_back(std::move(give));
+        }
+        items.push_back(Choice("Invincible (cheat)", "invincible", {"off", "on"}));
+        items.push_back(Choice("Infinite items (cheat)", "inf_items", {"off", "on"}));
+        items.push_back(Choice("Infinite sharpness (cheat)", "inf_sharpness", {"off", "on"}));
+        items.push_back(Choice("Damage multiplier (cheat)", "damage_mult", {"1", "1.5", "2", "3", "5", "10"}));
+        NextGroup(items);
         items.push_back(Info("Mods you add change the game's files. A change applies the next time the game starts.", 2));
         if (mods.empty()) {
             items.push_back(Info("No mods yet. Drop a mod's folder or .zip on this window, or open the folder and copy it there.", 1));
@@ -1566,50 +2055,7 @@ private:
         } else {
             items.push_back(Info("Not in a room."));
         }
-        if (st.hosting) {
-            const auto shared = ShareAddresses();
-            items.push_back(Info(Tr("Hosting. Send one of these addresses to your friends:"), 3));
-            for (const auto& [ip, where, vpn] : shared) {
-                (void)vpn;
-                items.push_back(Info("  " + ip + ":" + std::to_string(st.hosted_port) + "  (" + Tr(where) + ")", 3));
-            }
-            if (shared.empty()) items.push_back(Info(Tr("No VPN or local network found: friends need your public IP and the port open on your router."), 4));
-            Item copy = Action("Copy the address", [this, port = st.hosted_port] { CopyAddress(port); }, "Copy");
-            copy.id = "copy_address";
-            items.push_back(copy);
-        }
         items.push_back(TextField("Nickname", &nick_, 20, false, [this] { host_.apply("nick", nick_); }));
-        {   // the easy way: one click to host (the address to send is copied), one click to join with a pasted address
-            Item host = Action(st.hosting ? "Close the room I host" : "Host a room", [this, hosting = st.hosting] {
-                if (hosting) {
-                    mh4n::rooms::Leave();
-                    mh4n::rooms::CloseRoom();
-                    Say("Room closed.");
-                    return;
-                }
-                const int port = std::atoi(host_port_.c_str());
-                if (port <= 0 || port > 65535 || !mh4n::rooms::ValidNickname(nick_)) {
-                    Say(mh4n::rooms::ValidNickname(nick_) ? "The port must be 1 to 65535." : "Nickname: 4 to 20 letters, digits, spaces, dots, underscores or dashes.");
-                    return;
-                }
-                mh4n::rooms::HostRequest room;
-                room.port = static_cast<std::uint16_t>(port);
-                room.name = "Caravan4URecomp room";
-                room.slots = 16;
-                room.password = host_password_;
-                room.host_username = nick_;
-                std::string error;
-                if (!mh4n::rooms::Host(room, &error)) {
-                    Say(error);
-                    return;
-                }
-                JoinRoom("127.0.0.1", room.port, host_password_);
-                share_at_ = {};  // look at the adapters again
-                CopyAddress(static_cast<unsigned>(port));
-            }, st.hosting ? "Close" : "Host");
-            host.id = "host";
-            items.push_back(host);
-        }
         {
             Item paste = Action("Join with the copied address", [this] {
                 const std::string text = host_.action ? host_.action("paste") : std::string();
@@ -1645,13 +2091,57 @@ private:
             }
             JoinRoom(host, static_cast<std::uint16_t>(port), password_);
         }, "Join"));
-        items.push_back(TextField("Host port (UDP)", &host_port_, 5, false, [this] { host_.apply("host_port", host_port_); }));
-        items.push_back(TextField("Host password", &host_password_, 32, true));
         items.push_back(Action("Leave the room", [this] {
             mh4n::rooms::Leave();
             Say("Left the room.");
         }, "Leave"));
         items.push_back(Info("Then, in the game: Gathering Hall, Local Play."));
+        NextGroup(items);
+        if (st.hosting) {
+            const auto shared = ShareAddresses();
+            items.push_back(Info(Tr("Hosting. Send one of these addresses to your friends:"), 3));
+            for (const auto& [ip, where, vpn] : shared) {
+                (void)vpn;
+                items.push_back(Info("  " + ip + ":" + std::to_string(st.hosted_port) + "  (" + Tr(where) + ")", 3));
+            }
+            if (shared.empty()) items.push_back(Info(Tr("No VPN or local network found: friends need your public IP and the port open on your router."), 4));
+            Item copy = Action("Copy the address", [this, port = st.hosted_port] { CopyAddress(port); }, "Copy");
+            copy.id = "copy_address";
+            items.push_back(copy);
+        }
+        items.push_back(TextField("Host port (UDP)", &host_port_, 5, false, [this] { host_.apply("host_port", host_port_); }));
+        items.push_back(TextField("Host password", &host_password_, 32, true));
+        {   // the easy way: one click to host (the address to send is copied), one click to join with a pasted address
+            Item host = Action(st.hosting ? "Close the room I host" : "Host a room", [this, hosting = st.hosting] {
+                if (hosting) {
+                    mh4n::rooms::Leave();
+                    mh4n::rooms::CloseRoom();
+                    Say("Room closed.");
+                    return;
+                }
+                const int port = std::atoi(host_port_.c_str());
+                if (port <= 0 || port > 65535 || !mh4n::rooms::ValidNickname(nick_)) {
+                    Say(mh4n::rooms::ValidNickname(nick_) ? "The port must be 1 to 65535." : "Nickname: 4 to 20 letters, digits, spaces, dots, underscores or dashes.");
+                    return;
+                }
+                mh4n::rooms::HostRequest room;
+                room.port = static_cast<std::uint16_t>(port);
+                room.name = "Caravan4URecomp room";
+                room.slots = 16;
+                room.password = host_password_;
+                room.host_username = nick_;
+                std::string error;
+                if (!mh4n::rooms::Host(room, &error)) {
+                    Say(error);
+                    return;
+                }
+                JoinRoom("127.0.0.1", room.port, host_password_);
+                share_at_ = {};  // look at the adapters again
+                CopyAddress(static_cast<unsigned>(port));
+            }, st.hosting ? "Close" : "Host");
+            host.id = "host";
+            items.push_back(host);
+        }
     }
 
     // The addresses a friend can reach this PC on (ip, where, virtual network), asked of the shell and kept a few seconds.
@@ -1826,21 +2316,71 @@ private:
 
         View view;
         view.open = true;
+        view.picker = page_ == Page::Items;
         view.title = Tr(kTitles[static_cast<int>(page_)]);
+        view.sections = Tr("Sections");
         for (int t = 0; t < kTabCount; ++t) view.tabs.push_back(Tr(kTabNames[t]));
-        view.keys = {{"A", Tr("Accept  (Enter)")}, {"B", Tr("Back  (Esc)")}, {"LB RB", Tr("Pages  (Q / E)")}, {"L3 R3", Tr("Close  (F1)")}};
+        for (const auto name : GroupNames()) view.groups.push_back(Tr(name));
+        view.group = group_[static_cast<int>(page_)];
+        if (input_ == Input::Pad) {
+            const auto pad = host_.value("controller_family");
+            const bool ps = input_pad_ == SDL_GAMEPAD_TYPE_PS3 || input_pad_ == SDL_GAMEPAD_TYPE_PS4 || input_pad_ == SDL_GAMEPAD_TYPE_PS5 ||
+                            (input_pad_ == SDL_GAMEPAD_TYPE_UNKNOWN && pad == "ps");
+            const bool nintendo = input_pad_ == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO ||
+                                  input_pad_ == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_LEFT ||
+                                  input_pad_ == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT ||
+                                  input_pad_ == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_PAIR ||
+                                  (input_pad_ == SDL_GAMEPAD_TYPE_UNKNOWN && pad == "nintendo");
+            view.section_previous = ps ? "L1" : nintendo ? "L" : "LB";
+            view.section_next = ps ? "R1" : nintendo ? "R" : "RB";
+            view.group_previous = ps ? "L2" : nintendo ? "ZL" : "LT";
+            view.group_next = ps ? "R2" : nintendo ? "ZR" : "RT";
+            view.keys = {{view.section_previous + "/" + view.section_next, Tr("Section")}, {Tr("D-pad"), Tr("Navigate")},
+                         {ps ? "ps-cross" : nintendo ? "B" : "A", Tr("Accept")}, {ps ? "ps-circle" : nintendo ? "A" : "B", Tr("Back")}};
+            if (view.groups.size() > 1) view.keys.insert(view.keys.begin() + 1, {view.group_previous + "/" + view.group_next, Tr("Group")});
+            if (view.picker) {
+                const std::string accept = ps ? "ps-cross" : nintendo ? "B" : "A";
+                const std::string back = ps ? "ps-circle" : nintendo ? "A" : "B";
+                view.keys = {{ps ? "ps-square" : nintendo ? "Y" : "X", Tr("Search")},
+                             {view.section_previous + "/" + view.section_next, Tr("How many")},
+                             {view.group_previous + "/" + view.group_next, Tr("Put them in")},
+                             {accept, Tr("Accept")}, {back, Tr("Back")}};
+                view.keyboard_hints = {{Tr("D-pad"), Tr("Navigate")}, {accept, Tr("Press key")},
+                                       {ps ? "ps-square" : nintendo ? "Y" : "X", Tr("Delete")},
+                                       {ps ? "Options" : nintendo ? "+" : "Menu", Tr("Accept")}, {back, Tr("Back")}};
+            }
+        } else if (input_ == Input::Mouse) {
+            view.keys = {{Tr("Click"), Tr("Select")}, {Tr("Wheel"), Tr("Scroll")}, {Tr("Right click"), Tr("Back")}};
+        } else {
+            view.keys = {{"Q/E", Tr("Section")}, {Tr("PgUp/PgDn"), Tr("Group")}, {Tr("Arrows"), Tr("Navigate")}, {"Enter", Tr("Accept")}, {"Esc", Tr("Back")}};
+        }
+        view.modal_title = modal_.title;
+        view.modal_detail = modal_.detail;
+        view.modal_options = modal_.options;
+        view.modal_selection = modal_.selection;
+        view.modal_current = modal_.current;
+        if (search_keyboard_) {
+            for (int key = 0; key < 40; ++key) view.keyboard_keys.push_back(SearchKeyText(keyboard_page_, key));
+            for (const auto* label : {"Shift", "#+=", "Space", "Delete", "Cancel", "Accept"}) view.keyboard_keys.push_back(Tr(label));
+            view.keyboard_selection = keyboard_selection_;
+            if (input_ != Input::Pad) view.keyboard_hints = {{"Enter", Tr("Accept")}, {"Esc", Tr("Back")}};
+        }
         view.tab = TabOf(page_);
         view.sel = sel;
         view.scroll = scroll_;
         view.hover_tab = hover_tab_;
         view.hover_row = hover_row_;
+        view.mouse = input_ == Input::Mouse;
         for (std::size_t i = 0; i < items.size(); ++i) {
             const Item& item = items[i];
             ViewRow r;
+            r.id = item.id;
             r.label = Tr(item.label);
             r.help = Tr(item.help);
             r.selected = static_cast<int>(i) == sel && item.Selectable();
+            if (view.picker && item.id.starts_with("give_")) r.selected = std::atoi(item.id.c_str() + 5) == picker_item_;
             switch (item.kind) {
+            case Item::Group: break;
             case Item::Info:
                 r.kind = ViewRow::Info;
                 r.color = item.color;
@@ -1869,6 +2409,7 @@ private:
                 } else {
                     r.kind = ViewRow::Button;
                     r.value = Tr(item.cap);
+                    if (view.picker && i == 3) r.enabled = picker_item_ >= 0;
                 }
                 break;
             case Item::Text: {
@@ -1877,6 +2418,7 @@ private:
                 if (item.secret) shown.assign(shown.size(), '*');
                 r.value = shown;
                 r.caret = edit_ == item.target;
+                if (r.caret) r.caret_bytes = edit_caret_;
                 break;
             }
             }
