@@ -1,1 +1,1 @@
-Caravan4URecomp 0.7.0
+Caravan4URecomp 0.8.0
