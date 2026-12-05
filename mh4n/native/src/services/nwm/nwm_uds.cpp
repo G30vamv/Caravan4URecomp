@@ -78,6 +78,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
@@ -239,10 +240,14 @@ struct Node {
     bool connected = false;
     bool spec = false;
     u16 node_id = 0;
+    u64 auth_deadline = 0;
 };
 
 struct UdsState {
     ServiceContext* context = nullptr;  // set by the first session and by StartNwm (the state lives in it)
+    SystemPages* pages = nullptr;
+    rooms::Client::Connection room;
+    u64 network_revision = 0;
     bool initialized = false;
     std::shared_ptr<Event> connection_status_event;
     std::shared_ptr<SharedMemory> recv_buffer_memory;
@@ -272,14 +277,14 @@ bool Is(const UdsState& s, NetworkStatus status) {
 // ---- the room ----------------------------------------------------------------------------------------------
 
 // Azahar's SendPacket: to the room this console is in, from the room's MAC address; nothing when it is in none.
-void SendPacket(rooms::WifiPacket& packet) {
-    rooms::Default().SendWifi(packet);
+bool SendPacket(const UdsState& s, rooms::WifiPacket packet) {
+    return rooms::Default().SendWifi(std::move(packet), s.room.id);
 }
 
 // Azahar's NWM_UDS::GetMacAddress: the room's address for this console when it is in a room, else the console's.
 MacAddress GetMacAddress(const UdsState& s) {
-    if (const std::optional<MacAddress> room = rooms::Default().RoomMac()) {
-        return *room;
+    if (s.room.id != 0) {
+        return s.room.mac;
     }
     return s.context != nullptr ? cfg::GetMacAddress(*s.context) : MacAddress{};
 }
@@ -333,13 +338,16 @@ void ScheduleBeacon(Kernel& kernel, const std::shared_ptr<UdsState>& state, u64 
         if (!Is(*locked, NetworkStatus::ConnectedAsHost)) {
             return;
         }
-        if (rooms::Default().RoomMac().has_value()) {
+        std::erase_if(locked->node_map, [due_tick](const auto& entry) {
+            return !entry.second.connected && due_tick >= entry.second.auth_deadline;
+        });
+        if (locked->room.id != 0) {
             rooms::WifiPacket packet;
             packet.type = rooms::WifiPacket::Type::Beacon;
             packet.data = nwm::GenerateBeaconFrame(locked->network_info, locked->node_info);
             packet.destination = rooms::kBroadcastMac;
             packet.channel = locked->network_channel;
-            SendPacket(packet);
+            SendPacket(*locked, std::move(packet));
         }
         ScheduleBeacon(kernel, locked, due_tick + kBeaconIntervalTicks);
     });
@@ -375,11 +383,11 @@ std::optional<MacAddress> GetNodeMacAddress(const UdsState& s, u16 dest_node_id,
 // Note: this is not how UDS on a 3DS does it, but it should not be needed for the room (Azahar's note). The entry count
 // is Azahar's `std::size_t`, 8 bytes, as its 64-bit builds send it, then the MAC address and the node id (host order,
 // little-endian) of every connected client.
-void BroadcastNodeMap(UdsState& s) {
+bool SendNodeMap(const UdsState& s, const MacAddress& destination) {
     rooms::WifiPacket packet;
     packet.channel = s.network_channel;
     packet.type = rooms::WifiPacket::Type::NodeMap;
-    packet.destination = rooms::kBroadcastMac;
+    packet.destination = destination;
     u64 count = 0;
     for (const auto& [mac, node] : s.node_map) {
         count += node.connected && !node.spec ? 1 : 0;
@@ -394,12 +402,13 @@ void BroadcastNodeMap(UdsState& s) {
             packet.data.push_back(static_cast<u8>(node.node_id >> 8));
         }
     }
-    SendPacket(packet);
+    return SendPacket(s, std::move(packet));
 }
 
 void HandleNodeMapPacket(UdsState& s, const rooms::WifiPacket& packet) {
-    if (Is(s, NetworkStatus::ConnectedAsHost)) {
-        MH4N_LOG(Debug, kLog, "Ignored NodeMapPacket since connection_status is host");
+    if ((!Is(s, NetworkStatus::Connecting) && !Is(s, NetworkStatus::ConnectedAsClient) &&
+         !Is(s, NetworkStatus::ConnectedAsSpectator)) ||
+        packet.transmitter != s.network_info.HostMac()) {
         return;
     }
     if (packet.data.size() < 8) {
@@ -432,14 +441,12 @@ void HandleBeaconFrame(UdsState& s, const rooms::WifiPacket& packet) {
 }
 
 void HandleAssociationResponseFrame(UdsState& s, const rooms::WifiPacket& packet) {
+    if (!Is(s, NetworkStatus::Connecting) || packet.transmitter != s.network_info.HostMac()) {
+        return;
+    }
     const auto result = nwm::ParseAssociationResponse(packet.data);
     if (!result || result->status != 0) {
         MH4N_LOG(Error, kLog, "Could not join network");
-        return;
-    }
-    if (!Is(s, NetworkStatus::Connecting)) {
-        MH4N_LOG(Debug, kLog, "Ignored AssociationResponseFrame because connection status is {}",
-                 s.connection_status.status);
         return;
     }
     // Send the EAPoL-Start packet to the server.
@@ -448,10 +455,10 @@ void HandleAssociationResponseFrame(UdsState& s, const rooms::WifiPacket& packet
     eapol_start.data = nwm::GenerateEapolStartFrame(result->association_id, s.conn_type, s.current_node);
     eapol_start.destination = packet.transmitter;
     eapol_start.type = rooms::WifiPacket::Type::Data;
-    SendPacket(eapol_start);
+    SendPacket(s, std::move(eapol_start));
 }
 
-void FinishConnect(UdsState& s, Kernel& kernel) {
+void FinishConnect(UdsState& s, Kernel& kernel, Result result) {
     if (s.connect_timeout_set) {
         kernel.Cancel(s.connect_timeout);
         s.connect_timeout_set = false;
@@ -465,9 +472,97 @@ void FinishConnect(UdsState& s, Kernel& kernel) {
         return;
     }
     Reply reply(request->CommandId(), 1, 0);
-    reply.Push(kResultSuccess);
+    reply.Push(result);
     request->Deliver(std::move(reply));
-    MH4N_LOG(Debug, kLog, "connection sequence finished");
+}
+
+void SendDeauthentication(const UdsState& s, const MacAddress& destination) {
+    rooms::WifiPacket packet;
+    packet.channel = s.network_channel;
+    packet.destination = destination;
+    packet.type = rooms::WifiPacket::Type::Deauthentication;
+    SendPacket(s, std::move(packet));
+}
+
+void NotifyHostedClients(const UdsState& s) {
+    for (const auto& [mac, node] : s.node_map) {
+        SendDeauthentication(s, mac);
+    }
+}
+
+void AnnounceNetworkDeparture(const UdsState& s) {
+    if (Is(s, NetworkStatus::ConnectedAsHost)) {
+        NotifyHostedClients(s);
+    } else if (s.network_info.HostMac() != MacAddress{}) {
+        SendDeauthentication(s, s.network_info.HostMac());
+    }
+}
+
+void ResetNetwork(const std::shared_ptr<UdsState>& state, NetworkStatusChangeReason reason, bool notify,
+                  bool clear_channels = true) {
+    UdsState& s = *state;
+    Kernel& kernel = s.context->GetKernel();
+    for (const u64 event : s.beacon_events) {
+        kernel.Cancel(event);
+    }
+    s.beacon_events.clear();
+    const u16 node_id = s.connection_status.network_node_id;
+    const u16 changed = s.connection_status.node_bitmask | s.connection_status.changed_nodes;
+    s.connection_status = {};
+    s.connection_status.status = static_cast<u32>(NetworkStatus::NotConnected);
+    s.connection_status.status_change_reason = static_cast<u32>(reason);
+    s.connection_status.network_node_id = node_id;
+    if (reason == NetworkStatusChangeReason::ConnectionLost) {
+        s.connection_status.changed_nodes = changed;
+    }
+    s.conn_type = ConnectionType::Client;
+    s.network_channel = kDefaultNetworkChannel;
+    s.network_info = {};
+    s.node_map.clear();
+    s.node_info.assign(1, s.current_node);
+    s.received_beacons.clear();
+    ++s.network_revision;
+    FinishConnect(s, kernel, kErrConnectTimeout);
+    if (notify) {
+        Signal(state, s.connection_status_event);
+    }
+    for (auto& [channel, binding] : s.channel_data) {
+        binding.received_packets.clear();
+        if (clear_channels) {
+            Signal(state, binding.event);
+        }
+    }
+    if (clear_channels) {
+        s.channel_data.clear();
+    }
+}
+
+void SyncRoom(const std::shared_ptr<UdsState>& state, rooms::Client::Connection room) {
+    UdsState& s = *state;
+    if (room.id == s.room.id) {
+        return;
+    }
+    MH4N_LOG(Info, kLog, "[{}] room connection {} -> {}, UDS status {}", UdsClock(),
+             s.room.id, room.id, s.connection_status.status);
+    const bool active = s.initialized && !Is(s, NetworkStatus::NotConnected);
+    // A game may bind channels while idle, before the first room is joined.
+    const bool clear_channels = active || s.room.id != 0;
+    ResetNetwork(state, active ? NetworkStatusChangeReason::ConnectionLost : NetworkStatusChangeReason::None,
+                 active, clear_channels);
+    s.room = room;
+    if (s.pages) {
+        s.pages->SetMacAddress(GetMacAddress(s));
+    }
+}
+
+bool SendNodeList(const UdsState& s, const MacAddress& client, u16 node_id, const MacAddress& destination) {
+    rooms::WifiPacket packet;
+    packet.channel = s.network_channel;
+    packet.data = nwm::GenerateEapolLogoffFrame(client, node_id, s.node_info,
+                                              s.network_info.max_nodes, s.network_info.total_nodes);
+    packet.destination = destination;
+    packet.type = rooms::WifiPacket::Type::Data;
+    return SendPacket(s, std::move(packet));
 }
 
 void HandleEapolPacket(const std::shared_ptr<UdsState>& state, const rooms::WifiPacket& packet) {
@@ -492,6 +587,10 @@ void HandleEapolPacket(const std::shared_ptr<UdsState>& state, const rooms::Wifi
             MH4N_LOG(Info, kLog, "Connection sequence aborted, because the client is already connected");
             return;
         }
+        if (s.context->GetKernel().NowTicks() >= node_it->second.auth_deadline) {
+            s.node_map.erase(node_it);
+            return;
+        }
         const auto eapol_start = nwm::ParseEapolStartFrame(packet.data);
         if (!eapol_start) {
             return;
@@ -504,7 +603,6 @@ void HandleEapolPacket(const std::shared_ptr<UdsState>& state, const rooms::Wifi
                 return;
             }
             node.network_node_id = node_id;
-            MH4N_LOG(Info, kLog, "[{}] handshake: EAPoL-Start accepted, node {} given", UdsClock(), node_id);
             s.connection_status.node_bitmask |= static_cast<u16>(1 << (node_id - 1));
             s.connection_status.changed_nodes |= static_cast<u16>(1 << (node_id - 1));
             s.connection_status.nodes[node_id - 1] = node.network_node_id;
@@ -517,7 +615,10 @@ void HandleEapolPacket(const std::shared_ptr<UdsState>& state, const rooms::Wifi
             entry.node_id = node.network_node_id;
             entry.connected = true;
             entry.spec = false;
-            BroadcastNodeMap(s);
+            MH4N_LOG(Info, kLog, "[{}] handshake: EAPoL-Start accepted, node {} given to {}, session {}, slots {}/{} mask {:#06x}",
+                     UdsClock(), node_id, rooms::FormatMac(packet.transmitter), s.room.id, s.connection_status.total_nodes,
+                     s.connection_status.max_nodes, s.connection_status.node_bitmask);
+            SendNodeMap(s, rooms::kBroadcastMac);
         } else if (eapol_start->connection_type == static_cast<u8>(ConnectionType::Spectator)) {
             Node& entry = s.node_map[packet.transmitter];
             entry.node_id = nwm::kNodeIdSpec;
@@ -526,22 +627,21 @@ void HandleEapolPacket(const std::shared_ptr<UdsState>& state, const rooms::Wifi
         } else {
             MH4N_LOG(Error, kLog, "Client tried connecting with unknown connection type: {:#x}",
                      eapol_start->connection_type);
+            s.node_map.erase(node_it);
+            return;
         }
         // Send the EAPoL-Logoff packet. On a 3DS it goes to the new client only, and a packet with the node
         // information is broadcast; Azahar broadcasts the logoff instead (its TODO), and so does this.
-        rooms::WifiPacket eapol_logoff;
-        eapol_logoff.channel = s.network_channel;
-        eapol_logoff.data = nwm::GenerateEapolLogoffFrame(packet.transmitter, node.network_node_id, s.node_info,
-                                                          s.network_info.max_nodes, s.network_info.total_nodes);
-        eapol_logoff.destination = rooms::kBroadcastMac;
-        eapol_logoff.type = rooms::WifiPacket::Type::Data;
-        SendPacket(eapol_logoff);
+        SendNodeList(s, packet.transmitter, node.network_node_id, rooms::kBroadcastMac);
         Signal(state, s.connection_status_event);
         return;
     }
 
+    if (*type != nwm::kEapolLogoffMagic || packet.transmitter != s.network_info.HostMac()) {
+        return;
+    }
     const auto logoff = nwm::ParseEapolLogoffFrame(packet.data);
-    if (!logoff) {
+    if (!logoff || logoff->max_nodes > kUdsMaxNodes || logoff->connected_nodes > logoff->max_nodes) {
         return;
     }
     if (Is(s, NetworkStatus::Connecting)) {
@@ -549,12 +649,12 @@ void HandleEapolPacket(const std::shared_ptr<UdsState>& state, const rooms::Wifi
         // same time as another sees both: take only the one for this console, or two consoles end up with the same
         // node id and the game drops one. (A host that doesn't fill in the address sends zeros: take those as
         // before.)
-        if (logoff->client_mac != MacAddress{}) {
-            const std::optional<MacAddress> mine = rooms::Default().RoomMac();
-            if (mine && logoff->client_mac != *mine) {
-                MH4N_LOG(Info, kLog, "Ignored an EAPoL-Logoff for another console");
-                return;
-            }
+        if (logoff->client_mac != MacAddress{} && logoff->client_mac != s.room.mac) {
+            return;
+        }
+        if (s.conn_type == ConnectionType::Client &&
+            (logoff->assigned_node_id <= 1 || logoff->assigned_node_id > logoff->max_nodes)) {
+            return;
         }
         s.network_info.SetHostMac(packet.transmitter);
         s.network_info.total_nodes = logoff->connected_nodes;
@@ -586,17 +686,14 @@ void HandleEapolPacket(const std::shared_ptr<UdsState>& state, const rooms::Wifi
         // We're now connected, signal the application
         s.connection_status.status_change_reason = static_cast<u32>(NetworkStatusChangeReason::ConnectionEstablished);
         Signal(state, s.connection_status_event);
-        if (s.context != nullptr) {
-            FinishConnect(s, s.context->GetKernel());  // Azahar: SignalEventAsync(connection_event)
-        }
+        FinishConnect(s, s.context->GetKernel(), kResultSuccess);
         MH4N_LOG(Info, kLog, "connected to the network of {:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X} as node {}",
                  packet.transmitter[0], packet.transmitter[1], packet.transmitter[2], packet.transmitter[3],
                  packet.transmitter[4], packet.transmitter[5], logoff->assigned_node_id);
         return;
     }
     if (Is(s, NetworkStatus::ConnectedAsClient) || Is(s, NetworkStatus::ConnectedAsSpectator)) {
-        // In the current implementation the host isn't broadcasting the node information, so the clients take it from
-        // the logoffs (Azahar's TODO).
+        // The node map gives routes. The logoff carries the node information the game reads.
         s.network_info.total_nodes = logoff->connected_nodes;
         s.connection_status.total_nodes = logoff->connected_nodes;
         std::memset(s.connection_status.nodes, 0, sizeof(s.connection_status.nodes));
@@ -615,7 +712,12 @@ void HandleEapolPacket(const std::shared_ptr<UdsState>& state, const rooms::Wifi
                 s.node_info[index - 1] = node;
             }
         }
-        s.connection_status.changed_nodes = static_cast<u16>(old_bitmask ^ s.connection_status.node_bitmask);
+        s.connection_status.changed_nodes |= static_cast<u16>(old_bitmask ^ s.connection_status.node_bitmask);
+        if (old_bitmask != s.connection_status.node_bitmask) {
+            MH4N_LOG(Info, kLog, "[{}] UDS received slots from host {}, session {}, local node {}, mask {:#06x} -> {:#06x}, total {}",
+                     UdsClock(), rooms::FormatMac(packet.transmitter), s.room.id, s.connection_status.network_node_id,
+                     old_bitmask, s.connection_status.node_bitmask, s.connection_status.total_nodes);
+        }
         Signal(state, s.connection_status_event);
     }
 }
@@ -645,7 +747,7 @@ void HandleSecureDataPacket(const std::shared_ptr<UdsState>& state, const rooms:
             // Broadcast the packet so the right receiver can get it.
             rooms::WifiPacket out = packet;
             out.destination = rooms::kBroadcastMac;
-            SendPacket(out);
+            SendPacket(s, std::move(out));
         }
         return;
     }
@@ -677,7 +779,7 @@ void SendAssociationResponseFrame(UdsState& s, const MacAddress& address) {
     assoc_response.data = nwm::GenerateAssocResponseFrame(0, 1, s.network_info.NetworkId());
     assoc_response.destination = address;
     assoc_response.type = rooms::WifiPacket::Type::AssociationResponse;
-    SendPacket(assoc_response);
+    SendPacket(s, std::move(assoc_response));
 }
 
 void HandleAuthenticationFrame(UdsState& s, const rooms::WifiPacket& packet) {
@@ -691,7 +793,8 @@ void HandleAuthenticationFrame(UdsState& s, const rooms::WifiPacket& packet) {
                  s.connection_status.status);
         return;
     }
-    if (s.node_map.find(packet.transmitter) != s.node_map.end()) {
+    const auto existing = s.node_map.find(packet.transmitter);
+    if (existing != s.node_map.end() && existing->second.connected) {
         MH4N_LOG(Error, kLog,
                  "Connection sequence aborted, because there is already a connected client with that MAC-Adress");
         return;
@@ -706,54 +809,104 @@ void HandleAuthenticationFrame(UdsState& s, const rooms::WifiPacket& packet) {
     auth_response.data = nwm::GenerateAuthenticationFrame(nwm::AuthenticationSeq::SEQ2);
     auth_response.destination = packet.transmitter;
     auth_response.type = rooms::WifiPacket::Type::Authentication;
-    s.node_map[packet.transmitter].connected = false;
+    s.node_map[packet.transmitter].auth_deadline =
+        s.context->GetKernel().NowTicks() + NsToTicks(static_cast<u64>(kConnectionTimeoutNs));
     MH4N_LOG(Info, kLog, "handshake: authentication from {:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}, answering",
              packet.transmitter[0], packet.transmitter[1], packet.transmitter[2], packet.transmitter[3],
              packet.transmitter[4], packet.transmitter[5]);
-    SendPacket(auth_response);
+    SendPacket(s, std::move(auth_response));
     SendAssociationResponseFrame(s, packet.transmitter);
+}
+
+bool RemoveHostedNode(UdsState& s, const MacAddress& mac, const char* reason) {
+    const auto found = s.node_map.find(mac);
+    if (found == s.node_map.end()) {
+        return false;
+    }
+    const Node node = found->second;
+    s.node_map.erase(found);
+    if (!node.connected || node.spec || node.node_id <= 1 || node.node_id > kUdsMaxNodes) {
+        return false;
+    }
+    const std::size_t slot = node.node_id - 1;
+    const u16 bit = static_cast<u16>(1u << slot);
+    s.connection_status.node_bitmask &= static_cast<u16>(~bit);
+    s.connection_status.changed_nodes |= bit;
+    s.connection_status.nodes[slot] = 0;
+    if (slot < s.node_info.size()) {
+        s.node_info[slot] = {};
+    }
+    s.connection_status.total_nodes = static_cast<u8>(std::popcount(s.connection_status.node_bitmask));
+    s.network_info.total_nodes = s.connection_status.total_nodes;
+    MH4N_LOG(Info, kLog, "[{}] UDS removed node {} ({}), session {}, reason {}, slots {}/{} mask {:#06x}",
+             UdsClock(), node.node_id, rooms::FormatMac(mac), s.room.id, reason,
+             s.connection_status.total_nodes, s.connection_status.max_nodes, s.connection_status.node_bitmask);
+    return true;
+}
+
+void PublishHostedMembership(const std::shared_ptr<UdsState>& state) {
+    const UdsState& s = *state;
+    for (const auto& [mac, node] : s.node_map) {
+        if (node.connected) {
+            const bool map_queued = SendNodeMap(s, mac);
+            const bool list_queued = SendNodeList(s, mac, node.node_id, mac);
+            MH4N_LOG(Info, kLog, "[{}] UDS slot update to node {} ({}), session {}, mask {:#06x}, map queued {}, list queued {}",
+                     UdsClock(), node.node_id, rooms::FormatMac(mac), s.room.id, s.connection_status.node_bitmask,
+                     map_queued, list_queued);
+        }
+    }
+    Signal(state, s.connection_status_event);
 }
 
 void HandleDeauthenticationFrame(const std::shared_ptr<UdsState>& state, const rooms::WifiPacket& packet) {
     UdsState& s = *state;
-    if (!Is(s, NetworkStatus::ConnectedAsHost)) {
-        MH4N_LOG(Error, kLog, "Got deauthentication frame but we are not the host");
-        return;
+    if (Is(s, NetworkStatus::ConnectedAsHost)) {
+        if (RemoveHostedNode(s, packet.transmitter, "guest deauthentication")) {
+            PublishHostedMembership(state);
+        }
+    } else if ((Is(s, NetworkStatus::Connecting) || Is(s, NetworkStatus::ConnectedAsClient) ||
+                Is(s, NetworkStatus::ConnectedAsSpectator)) && packet.transmitter == s.network_info.HostMac()) {
+        MH4N_LOG(Info, kLog, "[{}] UDS host closed this connection", UdsClock());
+        ResetNetwork(state, NetworkStatusChangeReason::ConnectionLost, true);
     }
-    const auto found = s.node_map.find(packet.transmitter);
-    if (found == s.node_map.end()) {
-        MH4N_LOG(Error, kLog, "Got deauthentication frame from unknown node {:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
-                 packet.transmitter[0], packet.transmitter[1], packet.transmitter[2], packet.transmitter[3],
-             packet.transmitter[4], packet.transmitter[5]);
-        return;
+}
+
+void ReconcileRoomMembers(const std::shared_ptr<UdsState>& state, const std::vector<rooms::Member>& members) {
+    UdsState& s = *state;
+    const auto present = [&members](const MacAddress& mac) {
+        return std::any_of(members.begin(), members.end(),
+                           [&mac](const rooms::Member& member) { return member.mac == mac; });
+    };
+    if (!s.initialized || s.room.id == 0 || !present(s.room.mac)) {
+        return;  // the server may send its initial member list after acknowledging the join
     }
-    const Node node = found->second;
-    s.node_map.erase(found);
-    if (!node.connected) {
-        MH4N_LOG(Debug, kLog, "Received DeauthenticationFrame from a not connected MAC Address");
-        return;
+    s.received_beacons.remove_if([&present](const auto& beacon) { return !present(beacon.transmitter); });
+    if (Is(s, NetworkStatus::ConnectedAsHost)) {
+        std::vector<MacAddress> gone;
+        for (const auto& [mac, node] : s.node_map) {
+            if (!present(mac)) {
+                gone.push_back(mac);
+            }
+        }
+        bool changed = false;
+        for (const MacAddress& mac : gone) {
+            changed |= RemoveHostedNode(s, mac, "peer left ENet roster");
+        }
+        if (changed) {
+            PublishHostedMembership(state);
+        }
+    } else if ((Is(s, NetworkStatus::Connecting) || Is(s, NetworkStatus::ConnectedAsClient) ||
+                Is(s, NetworkStatus::ConnectedAsSpectator)) && !present(s.network_info.HostMac())) {
+        MH4N_LOG(Info, kLog, "[{}] UDS host left the room", UdsClock());
+        ResetNetwork(state, NetworkStatusChangeReason::ConnectionLost, true);
     }
-    const auto node_it = std::find_if(s.node_info.begin(), s.node_info.end(), [&node](const NodeInfo& info) {
-        return info.network_node_id == node.node_id;
-    });
-    if (node_it == s.node_info.end()) {
-        MH4N_LOG(Error, kLog, "node_it is last node of node_info");
-        return;
-    }
-    if (!node.spec && node.node_id >= 1 && node.node_id <= kUdsMaxNodes) {
-        s.connection_status.node_bitmask &= static_cast<u16>(~(1 << (node.node_id - 1)));
-        s.connection_status.changed_nodes |= static_cast<u16>(1 << (node.node_id - 1));
-        s.connection_status.total_nodes--;
-        s.connection_status.nodes[node.node_id - 1] = 0;
-        s.network_info.total_nodes--;
-    }
-    *node_it = NodeInfo{};
-    Signal(state, s.connection_status_event);
 }
 
 void OnWifiPacketReceived(const std::shared_ptr<UdsState>& state, const rooms::WifiPacket& packet) {
     UdsState& s = *state;
-    if (!s.initialized) {
+    const auto room = rooms::Default().WifiConnection();
+    SyncRoom(state, room);
+    if (!s.initialized || room.id == 0 || packet.connection_id != room.id) {
         return;
     }
     switch (packet.type) {
@@ -831,17 +984,23 @@ private:
 
     void Signal(const std::shared_ptr<Event>& event) { mh4n::Signal(state_, event); }
 
-    // The client sleeps `ns` of game time, then gets `reply`. Azahar puts the client thread in
-    // WaitHleEvent with a timeout (WakeAfterDelay: nsToCycles), writes the reply when the timeout
-    // wakes it, and adds no IPC delay; the event it waits on is one nobody holds, so only the timeout
-    // wakes it.
-    Handled ReplyAfter(Request& request, s64 ns, Reply reply) {
+    Handled FinishScanAfterDelay(Request& request, const MappedBuffer& buffer, Reply reply) {
         Kernel& kernel = Context().GetKernel();
         auto shared = std::make_shared<Reply>(std::move(reply));
-        kernel.ScheduleAt(kernel.NowTicks() + NsToTicks(static_cast<u64>(ns)),
-                          [pending = request.Share(), shared] {
-                              pending->Deliver(std::move(*shared));
-                          });
+        const std::weak_ptr<UdsState> weak = state_;
+        kernel.ScheduleAt(kernel.NowTicks() + NsToTicks(kBeaconScanNs),
+                          [pending = request.Share(), shared, buffer, weak, revision = S().network_revision,
+                           connection = S().room.id] {
+            if (pending->Finished() || pending->Cancelled()) {
+                return;
+            }
+            const auto state = weak.lock();
+            if (!state || state->network_revision != revision || rooms::Default().WifiConnection().id != connection) {
+                const BeaconDataReplyHeader empty{sizeof(BeaconDataReplyHeader), 0, buffer.Size()};
+                buffer.Write(&empty, 0, sizeof(empty));
+            }
+            pending->Deliver(std::move(*shared));
+        });
         return Handled::Deferred;
     }
 
@@ -855,6 +1014,10 @@ private:
     void DoInitialize(Request& request, u32 sharedmem_size, const NodeInfo& node,
                       std::shared_ptr<SharedMemory> sharedmem) {
         UdsState& s = S();
+        if (s.initialized) {
+            AnnounceNetworkDeparture(s);
+            ResetNetwork(state_, NetworkStatusChangeReason::None, false);
+        }
         s.current_node = node;
         s.initialized = true;
         s.recv_buffer_memory = std::move(sharedmem);
@@ -902,12 +1065,9 @@ private:
     // Outputs: 0: 0x00030040, 1: result
     void Shutdown(Request& request) {
         UdsState& s = S();
+        AnnounceNetworkDeparture(s);
+        ResetNetwork(state_, NetworkStatusChangeReason::None, false);
         s.initialized = false;
-        for (auto& bind_node : s.channel_data) {
-            Signal(bind_node.second.event);
-        }
-        s.channel_data.clear();
-        s.node_map.clear();
         s.recv_buffer_memory.reset();
         request.MakeReply(1, 0).Push(kResultSuccess);
         MH4N_LOG(Debug, kLog, "Shutdown");
@@ -965,6 +1125,7 @@ private:
     //          16: id, 17-18: input event handle, 19-20: output mapped buffer
     // Outputs: 1: result, 2-3: the output buffer
     Handled RecvBeaconBroadcastData(Request& request) {
+        SyncRoom(state_, rooms::Default().WifiConnection());
         const u32 out_buffer_size = request.Pop<u32>();
         request.Pop<u32>();  // unk1
         request.Pop<u32>();  // unk2
@@ -1039,14 +1200,20 @@ private:
         reply.Push(kResultSuccess);
         reply.PushMappedBuffer(*out_buffer);
         // On a real 3DS this is about 0.38 seconds.
-        return ReplyAfter(request, kBeaconScanNs, std::move(reply));
+        return FinishScanAfterDelay(request, *out_buffer, std::move(reply));
     }
 
     Handled ConnectCommon(Request& request, const std::vector<u8>& info_bytes, u8 connection_type) {
         UdsState& s = S();
+        SyncRoom(state_, rooms::Default().WifiConnection());
+        AnnounceNetworkDeparture(s);
+        ResetNetwork(state_, NetworkStatusChangeReason::None, false, false);
         NetworkInfo info{};
         std::memcpy(&info, info_bytes.data(), std::min(info_bytes.size(), sizeof(info)));
         s.network_info = info;
+        if (info.channel != 0) {
+            s.network_channel = info.channel;
+        }
         s.conn_type = static_cast<ConnectionType>(connection_type);
         // StartConnectionSequence: Connecting, then an authentication frame with SEQ1 to the host.
         s.connection_status.status = static_cast<u32>(NetworkStatus::Connecting);
@@ -1055,24 +1222,12 @@ private:
         auth_request.data = nwm::GenerateAuthenticationFrame(nwm::AuthenticationSeq::SEQ1);
         auth_request.destination = s.network_info.HostMac();
         auth_request.type = rooms::WifiPacket::Type::Authentication;
-        SendPacket(auth_request);
+        SendPacket(s, std::move(auth_request));
         MH4N_LOG(Info, kLog, "[{}] ConnectToNetwork: status {}", UdsClock(), s.connection_status.status);
 
         // Originally 300 ms, Azahar made it 5 s to accommodate high ping. The host's EAPoL-Logoff
         // completes the connection (FinishConnect); without it the sleep times out with the error.
         Kernel& kernel = Context().GetKernel();
-        if (s.connect_timeout_set) {
-            // a connection still waiting (Azahar sleeps the new client on a new event: the old one times out)
-            kernel.Cancel(s.connect_timeout);
-            s.connect_timeout_set = false;
-            const std::shared_ptr<Request> old = std::move(s.connect_request);
-            s.connect_request.reset();
-            if (old != nullptr && !old->Finished() && !old->Cancelled()) {
-                Reply timeout(old->CommandId(), 1, 0);
-                timeout.Push(kErrConnectTimeout);
-                old->Deliver(std::move(timeout));
-            }
-        }
         s.connect_request = request.Share();
         const std::weak_ptr<UdsState> weak = state_;
         s.connect_timeout = kernel.ScheduleAt(
@@ -1082,16 +1237,10 @@ private:
                     return;
                 }
                 locked->connect_timeout_set = false;
-                const std::shared_ptr<Request> pending = std::move(locked->connect_request);
-                locked->connect_request.reset();
-                if (pending == nullptr || pending->Finished() || pending->Cancelled()) {
-                    return;
-                }
                 MH4N_LOG(Error, kLog, "[{}] timed out when trying to connect to UDS server (status {})",
                          UdsClock(), locked->connection_status.status);
-                Reply reply(pending->CommandId(), 1, 0);
-                reply.Push(kErrConnectTimeout);
-                pending->Deliver(std::move(reply));
+                SendDeauthentication(*locked, locked->network_info.HostMac());
+                ResetNetwork(locked, NetworkStatusChangeReason::None, false, false);
             });
         s.connect_timeout_set = true;
         return Handled::Deferred;
@@ -1129,8 +1278,8 @@ private:
         NetworkInfo info{};
         std::memcpy(&info, info_bytes.data(), std::min(info_bytes.size(), sizeof(info)));
         // The real UDS module throws a fatal error if this fails.
-        if (info.max_nodes <= 1) {
-            FatalRequest("trying to host a network of only one member");
+        if (info.max_nodes <= 1 || info.max_nodes > kUdsMaxNodes) {
+            FatalRequest(info.max_nodes <= 1 ? "trying to host a network of only one member" : "too many UDS nodes");
             return kResultSuccess;
         }
         // Ensure the application data size is less than the maximum value.
@@ -1138,6 +1287,9 @@ private:
             FatalRequest("application data is too big");
             return kResultSuccess;
         }
+        SyncRoom(state_, rooms::Default().WifiConnection());
+        AnnounceNetworkDeparture(s);
+        ResetNetwork(state_, NetworkStatusChangeReason::None, false, false);
         s.network_info = info;
         // Basic information for this network (Azahar: NintendoOUI and NintendoTagId::NetworkInfo).
         s.network_info.oui_value[0] = nwm::kNintendoOui[0];
@@ -1214,28 +1366,14 @@ private:
     // Outputs: 1: result
     void DestroyNetwork(Request& request) {
         UdsState& s = S();
-        // Unschedule the beacon broadcast event (before the check, as Azahar does).
-        for (const u64 id : s.beacon_events) {
-            Context().GetKernel().Cancel(id);
-        }
-        s.beacon_events.clear();
         // Only a host can destroy.
         if (!Is(s, NetworkStatus::ConnectedAsHost)) {
             MH4N_LOG(Warning, kLog, "DestroyNetwork called with status {}", s.connection_status.status);
             request.MakeReply(1, 0).Push(kErrWrongStatus);
             return;
         }
-        // (a 3DS sends three deauthentication frames here: Azahar's TODO)
-        const u16 node_id = s.connection_status.network_node_id;
-        s.connection_status = {};
-        s.connection_status.status = static_cast<u32>(NetworkStatus::NotConnected);
-        s.connection_status.network_node_id = node_id;
-        s.node_map.clear();
-        Signal(s.connection_status_event);
-        for (auto& bind_node : s.channel_data) {
-            Signal(bind_node.second.event);
-        }
-        s.channel_data.clear();
+        NotifyHostedClients(s);
+        ResetNetwork(state_, NetworkStatusChangeReason::None, true);
         request.MakeReply(1, 0).Push(kResultSuccess);
         MH4N_LOG(Info, kLog, "[{}] DestroyNetwork: the hosted network is gone", UdsClock());
     }
@@ -1246,39 +1384,24 @@ private:
         MH4N_LOG(Info, kLog, "[{}] DisconnectNetwork: status {}, node {}", UdsClock(), S().connection_status.status, S().connection_status.network_node_id);
         if (Is(s, NetworkStatus::ConnectedAsHost)) {
             // A real 3DS makes strange things here. We do the same.
-            const u16 node_id = s.connection_status.network_node_id;
-            s.connection_status = {};
+            NotifyHostedClients(s);
+            ResetNetwork(state_, NetworkStatusChangeReason::None, false, false);
             s.connection_status.status = static_cast<u32>(NetworkStatus::ConnectedAsHost);
-            s.connection_status.network_node_id = node_id;
-            s.node_map.clear();
             MH4N_LOG(Debug, kLog, "called as a host");
             request.MakeReply(1, 0).Push(kErrWrongStatus);
             return;
         }
-        const u16 node_id = s.connection_status.network_node_id;
-        s.connection_status = {};
-        s.connection_status.status = static_cast<u32>(NetworkStatus::NotConnected);
-        s.connection_status.network_node_id = node_id;
-        s.node_map.clear();
-        Signal(s.connection_status_event);
-
-        rooms::WifiPacket deauth;
-        deauth.channel = s.network_channel;
-        deauth.destination = s.network_info.HostMac();
-        deauth.type = rooms::WifiPacket::Type::Deauthentication;
-        SendPacket(deauth);
-
-        for (auto& bind_node : s.channel_data) {
-            Signal(bind_node.second.event);
+        if (!Is(s, NetworkStatus::NotConnected)) {
+            SendDeauthentication(s, s.network_info.HostMac());
         }
-        s.channel_data.clear();
+        ResetNetwork(state_, NetworkStatusChangeReason::None, true);
         request.MakeReply(1, 0).Push(kResultSuccess);
     }
 
     // Inputs:  1: node id
     void EjectClient(Request& request) {
         const u16 network_node_id = request.Pop<u16>();
-        MH4N_LOG(Warning, kLog, "[{}] (stubbed) EjectClient called for node {}", UdsClock(), network_node_id);
+        MH4N_LOG(Info, kLog, "[{}] EjectClient called for node {}", UdsClock(), network_node_id);
         UdsState& s = S();
         Result result = kResultSuccess;
         if (network_node_id == 1) {
@@ -1289,20 +1412,19 @@ private:
             MH4N_LOG(Warning, kLog, "called with status {}", s.connection_status.status);
             result = kErrEjectNotHost;
         } else {
-            std::optional<MacAddress> dest = rooms::kBroadcastMac;
-            if (network_node_id != kBroadcastNetworkNodeId) {
-                dest = GetNodeMacAddress(s, network_node_id, 0);  // none: no error
-            }
-            if (dest) {
-                rooms::WifiPacket deauth;
-                deauth.channel = s.network_channel;
-                deauth.destination = *dest;
-                deauth.type = rooms::WifiPacket::Type::Deauthentication;
-                const int times = network_node_id == kBroadcastNetworkNodeId ? 3 : 1;
-                for (int i = 0; i < times; ++i) {
-                    rooms::WifiPacket copy = deauth;
-                    SendPacket(copy);
+            std::vector<MacAddress> ejected;
+            for (const auto& [mac, node] : s.node_map) {
+                if (node.connected && !node.spec &&
+                    (network_node_id == kBroadcastNetworkNodeId || node.node_id == network_node_id)) {
+                    ejected.push_back(mac);
                 }
+            }
+            for (const auto& mac : ejected) {
+                SendDeauthentication(s, mac);
+                RemoveHostedNode(s, mac, "UDS eject");
+            }
+            if (!ejected.empty()) {
+                PublishHostedMembership(state_);
             }
         }
         request.MakeReply(1, 0).Push(result);
@@ -1575,7 +1697,7 @@ private:
         packet.channel = s.network_channel;
         packet.data = nwm::GenerateDataPayload(input, data_channel, dest_node_id, s.connection_status.network_node_id, 0);
         packet.type = rooms::WifiPacket::Type::Data;
-        SendPacket(packet);
+        SendPacket(s, std::move(packet));
         request.MakeReply(1, 0).Push(kResultSuccess);
     }
 
@@ -1600,11 +1722,14 @@ MH4N_OPTION("runner", "--room-password", "TEXT", "the room's password (with --ro
 // the scheduler thread, and the frame callback that gives the shared page the room's MAC address. Owned by the runtime
 // (destroyed before the kernel) and stopped when the run ends.
 struct RoomLink {
-    u64 listener = 0;
+    u64 wifi_listener = 0;
+    u64 room_listener = 0;
     void Stop() {
-        if (listener != 0) {
-            rooms::Default().RemoveWifiListener(listener);
-            listener = 0;
+        if (wifi_listener != 0) {
+            rooms::Default().RemoveWifiListener(wifi_listener);
+            rooms::Default().RemoveRoomListener(room_listener);
+            wifi_listener = 0;
+            room_listener = 0;
         }
     }
     ~RoomLink() { Stop(); }
@@ -1720,6 +1845,7 @@ void StartNwm(Runtime& rt) {
     ServiceContext& context = manager->Context();
     const std::shared_ptr<UdsState> state = context.State<UdsState>("nwm::UDS");
     state->context = &context;
+    state->pages = rt.Pages();
 
     rooms::Client& client = rooms::Default();
     const std::string console_id_hash = rooms::ConsoleIdHash(cfg::GetConsoleUniqueId(context));
@@ -1735,7 +1861,7 @@ void StartNwm(Runtime& rt) {
     auto link = std::make_shared<RoomLink>();
     const std::weak_ptr<UdsState> weak = state;
     Kernel* kernel = &rt.GetKernel();
-    link->listener = client.AddWifiListener([weak, kernel](const rooms::WifiPacket& packet) {
+    link->wifi_listener = client.AddWifiListener([weak, kernel](const rooms::WifiPacket& packet) {
         if (weak.expired()) {
             return;
         }
@@ -1745,76 +1871,28 @@ void StartNwm(Runtime& rt) {
             }
         });
     });
+    link->room_listener = client.AddRoomListener(
+        [weak, kernel](rooms::Client::Connection snapshot, const std::vector<rooms::Member>& members) {
+            kernel->Post([weak, snapshot, members] {
+                if (const auto locked = weak.lock()) {
+                    const auto room = rooms::Default().WifiConnection();
+                    SyncRoom(locked, room);
+                    if (room.id == snapshot.id) {
+                        ReconcileRoomMembers(locked, members);
+                    }
+                }
+            });
+        });
     rt.Own(link);
     rt.OnFinish([link] {
         link->Stop();
         rooms::Default().WithdrawConsole();
     });
 
-    // MODIFIED for the Windows port: a console that leaves the room sends no deauthentication frame, so the host
-    // kept its node (and kept sending to its MAC: "unknown MAC address" in the room's log). Once a second the host
-    // checks its connected nodes against the room's members and drops those that were absent twice in a row.
-    auto absent = std::make_shared<std::map<MacAddress, int>>();
-    auto ticks = std::make_shared<u32>(0);
-    rt.OnFrame([weak, kernel, absent, ticks](u32, u64) {
-        if (++*ticks % 60 != 0) {
-            return;
-        }
-        const rooms::Status status = rooms::Default().GetStatus();
-        if (status.state != rooms::State::Joined && status.state != rooms::State::Moderator) {
-            absent->clear();
-            return;
-        }
-        std::vector<MacAddress> members;
-        for (const rooms::Member& m : status.members) {
-            members.push_back(m.mac);
-        }
-        kernel->Post([weak, absent, members] {
-            const std::shared_ptr<UdsState> locked = weak.lock();
-            if (!locked || !Is(*locked, NetworkStatus::ConnectedAsHost)) {
-                absent->clear();
-                return;
-            }
-            std::vector<MacAddress> gone;
-            for (const auto& [mac, node] : locked->node_map) {
-                if (!node.connected || node.spec) {
-                    continue;
-                }
-                if (std::find(members.begin(), members.end(), mac) != members.end()) {
-                    (*absent)[mac] = 0;
-                } else if (++(*absent)[mac] >= 2) {
-                    gone.push_back(mac);
-                }
-            }
-            for (const MacAddress& mac : gone) {
-                MH4N_LOG(Info, kLog, "[{}] handshake: {:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X} left the room: dropping its node",
-                         UdsClock(), mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
-                rooms::WifiPacket deauth;
-                deauth.transmitter = mac;
-                deauth.type = rooms::WifiPacket::Type::Deauthentication;
-                HandleDeauthenticationFrame(locked, deauth);
-                absent->erase(mac);
-            }
-        });
-    });
-
-    SystemPages* pages = rt.Pages();
-    if (pages == nullptr) {
-        return;
+    state->room = client.WifiConnection();
+    if (state->pages) {
+        state->pages->SetMacAddress(GetMacAddress(*state));
     }
-    const MacAddress mac = GetMacAddress(*state);
-    pages->SetMacAddress(mac);
-    // A room joined later (the app's menu while the game runs) gives the console its MAC address, as the port's app
-    // does: the page follows the room's address at the next frame.
-    auto shown = std::make_shared<MacAddress>(mac);
-    rt.OnFrame([pages, shown](u32, u64) {
-        const std::optional<MacAddress> room = rooms::Default().RoomMac();
-        if (room && *room != *shown) {
-            *shown = *room;
-            pages->SetMacAddress(*room);
-            MH4N_LOG(Info, kLog, "the console's MAC address is the room's now");
-        }
-    });
 }
 
 MH4N_REGISTER(BootStep, "services.ipc.nwm", BootStep{Phase::Services, StartNwm});
@@ -1824,24 +1902,33 @@ MH4N_REGISTER(BootStep, "services.ipc.nwm", BootStep{Phase::Services, StartNwm})
 LocalPlayGroup GetLocalPlayGroup(Runtime& runtime) {
     LocalPlayGroup group;
     auto* manager = FindServiceManager(runtime);
-    const auto* client = &rooms::Default();
-    const auto self = client->RoomMac();
-    if (!manager || !self) return group;
+    if (!manager) return group;
     const auto state = manager->Context().State<UdsState>("nwm::UDS");
+    SyncRoom(state, rooms::Default().WifiConnection());
     const UdsState& s = *state;
+    group.connection_id = s.room.id;
+    group.revision = s.network_revision;
+    if (s.room.id == 0) return group;
     const bool host = Is(s, NetworkStatus::ConnectedAsHost);
     const bool guest = Is(s, NetworkStatus::ConnectedAsClient);
     group.ready = !Is(s, NetworkStatus::Connecting) && !Is(s, NetworkStatus::ConnectedAsSpectator);
     if (!host && !guest) return group;
 
-    group.self = *self;
-    group.host = host ? *self : s.network_info.HostMac();
+    group.self = s.room.mac;
+    group.host = host ? group.self : s.network_info.HostMac();
     group.players.push_back(group.host);
+    group.slots.emplace_back(group.host, 1);
+    group.occupied = s.connection_status.node_bitmask;
+    group.total = s.connection_status.total_nodes;
     for (const auto& [mac, node] : s.node_map) {
-        if (node.connected && !node.spec && mac != group.host) group.players.push_back(mac);
+        if (node.connected && !node.spec && mac != group.host) {
+            group.players.push_back(mac);
+            group.slots.emplace_back(mac, node.node_id);
+        }
     }
-    if (guest && std::find(group.players.begin(), group.players.end(), *self) == group.players.end()) {
-        group.players.push_back(*self);
+    if (guest && std::find(group.players.begin(), group.players.end(), group.self) == group.players.end()) {
+        group.players.push_back(group.self);
+        group.slots.emplace_back(group.self, s.connection_status.network_node_id);
     }
     std::sort(group.players.begin(), group.players.end());
     group.ready = group.host != rooms::MacAddress{} && group.players.size() == s.connection_status.total_nodes;

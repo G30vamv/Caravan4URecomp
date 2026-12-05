@@ -218,6 +218,13 @@ NativePlatform::NativePlatform(Runtime& runtime, std::string user_dir,
             return word;
         };
         const std::lock_guard lock(mutex_);
+        if (packet.connection_id < peers_connection_) {
+            return;
+        }
+        if (packet.connection_id != peers_connection_) {
+            peers_connection_ = packet.connection_id;
+            peers_.clear();
+        }
         peers_[packet.transmitter] = {read(5), read(13), read(21), std::chrono::steady_clock::now()};
     });
     presence_ = std::thread([this] {
@@ -345,10 +352,18 @@ void NativePlatform::InstallNetSync(Port::NetSyncMode mode, double slack_ms, std
 }
 
 void NativePlatform::SendEndSkipPresence() {
+    auto& room = rooms::Default();
+    const u64 connection = room.WifiConnection().id;
+    if (connection == 0) {
+        return;
+    }
     EndVote vote;
     {
         std::lock_guard lock(mutex_);
-        if (end_skip_vote_ || std::chrono::steady_clock::now() < vote_linger_) vote = end_skip_;
+        if (end_skip_connection_ == connection &&
+            (end_skip_vote_ || std::chrono::steady_clock::now() < vote_linger_)) {
+            vote = end_skip_;
+        }
     }
     rooms::WifiPacket packet;
     packet.type = static_cast<rooms::WifiPacket::Type>(0x4d);
@@ -357,11 +372,10 @@ void NativePlatform::SendEndSkipPresence() {
     for (const u64 word : {vote.token, vote.ready, vote.commit}) {
         for (unsigned i = 0; i < 8; ++i) packet.data.push_back(static_cast<u8>(word >> (8 * i)));
     }
-    auto& room = rooms::Default();
-    room.SendWifi(packet);
+    room.SendWifi(packet, connection);
     // v1 peers must still see us. They will leave the original timer alone in a mixed group.
     packet.data = {'E', 'S', 'K', 'P', 1, 0, 0, 0, 0};
-    room.SendWifi(std::move(packet));
+    room.SendWifi(std::move(packet), connection);
 }
 
 void NativePlatform::VoteEndSkip(bool vote) {
@@ -373,9 +387,12 @@ void NativePlatform::VoteEndSkip(bool vote) {
         if (end_skip_vote_ == vote) return;
         end_skip_vote_ = vote;
         end_skip_logged_.clear();
+        end_skip_trace_at_ = {};
         if (vote) {
             end_skip_ = {next_token.fetch_add(1, std::memory_order_relaxed)};
             end_skip_group_ready_ = group.ready;
+            end_skip_connection_ = group.connection_id;
+            end_skip_revision_ = group.revision;
             end_skip_host_ = group.host;
             end_skip_players_ = group.players;
             vote_linger_ = {};
@@ -391,21 +408,28 @@ void NativePlatform::VoteEndSkip(bool vote) {
 bool NativePlatform::EndSkipAgreed() {
     const LocalPlayGroup group = GetLocalPlayGroup(runtime_);
     std::string_view status;
+    std::string diagnostics;
     bool send = false;
     bool agreed = false;
+    u64 round = 0;
     {
         std::lock_guard lock(mutex_);
         if (!end_skip_vote_) return false;
-        if (!end_skip_group_ready_ || !group.ready || group.host != end_skip_host_ ||
+        const auto now = std::chrono::steady_clock::now();
+        if (group.connection_id != end_skip_connection_ || group.revision != end_skip_revision_) {
+            status = "Local Play session ended; letting the countdown run";
+            send = end_skip_.token != 0;
+            end_skip_ = {};
+            vote_linger_ = {};
+        } else if (!end_skip_group_ready_ || !group.ready || group.host != end_skip_host_ ||
             group.players != end_skip_players_) {
             status = "Local Play group changed or is incomplete; letting the countdown run";
         } else if (group.players.size() <= 1) {
             return true;
         } else {
-            const auto now = std::chrono::steady_clock::now();
-            u64 round = 14695981039346656037ull;
+            round = 14695981039346656037ull;
             for (const auto& mac : group.players) {
-                const auto peer = peers_.find(mac);
+                const auto peer = peers_connection_ == group.connection_id ? peers_.find(mac) : peers_.end();
                 const u64 token = mac == group.self ? end_skip_.token :
                     peer != peers_.end() && now - peer->second.heard < std::chrono::seconds(3) ? peer->second.token : 0;
                 if (token == 0) {
@@ -435,11 +459,40 @@ bool NativePlatform::EndSkipAgreed() {
                 status = agreed ? "host confirmed the Local Play vote" : "waiting for the Local Play host";
             }
         }
+        if (status != end_skip_logged_ || now >= end_skip_trace_at_) {
+            end_skip_trace_at_ = now + std::chrono::seconds(1);
+            std::string expected, observed;
+            for (const auto& mac : end_skip_players_) {
+                if (!expected.empty()) expected += ", ";
+                expected += rooms::FormatMac(mac);
+            }
+            for (const auto& [mac, node] : group.slots) {
+                const auto peer = peers_connection_ == group.connection_id ? peers_.find(mac) : peers_.end();
+                std::string_view phase = "no recent v2 presence";
+                if (mac == group.self) {
+                    phase = "local";
+                } else if (peer != peers_.end() && now - peer->second.heard < std::chrono::seconds(3)) {
+                    if (peer->second.token == 0) phase = "no vote";
+                    else if (round != 0 && peer->second.commit == round) phase = "commit";
+                    else if (round != 0 && peer->second.ready == round) phase = "ack";
+                    else if (round != 0 && peer->second.ready != 0) phase = "ack differs";
+                    else phase = "voted";
+                }
+                if (!observed.empty()) observed += ", ";
+                observed += fmt::format("{} {}={}", node, rooms::FormatMac(mac), phase);
+            }
+            diagnostics = fmt::format("[{}] end skip detail: {}, session {} (voted {}), group {} (voted {}), "
+                                      "host {}, ready {}, expected [{}], slots {} mask {:#06x} [{}], round {:016x}",
+                                      rooms::NetClock(), status, group.connection_id, end_skip_connection_,
+                                      group.revision, end_skip_revision_, rooms::FormatMac(group.host), group.ready,
+                                      expected, group.total, group.occupied, observed, round);
+        }
         if (status == end_skip_logged_) status = {};
         else end_skip_logged_ = status;
     }
     if (send) SendEndSkipPresence();
     if (!status.empty()) MH4N_LOG(Info, kLog, "end skip: {}", status);
+    if (!diagnostics.empty()) MH4N_LOG(Info, kLog, "{}", diagnostics);
     return agreed;
 }
 

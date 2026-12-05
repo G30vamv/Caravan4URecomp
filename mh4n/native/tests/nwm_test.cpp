@@ -28,17 +28,22 @@ TEST_CASE("nwm_test needs recomp.h (the repository around native/)" * doctest::s
 #include <fstream>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <vector>
 
 #include "../src/kernel/deterministic.h"
+#include "../src/platform/platform_native.h"
+#include "../src/services/nwm/uds_frames.h"
 #include "mh4n/cfg.h"
 #include "mh4n/clock.h"
 #include "mh4n/ipc.h"
 #include "mh4n/loader.h"
 #include "mh4n/log.h"
 #include "mh4n/options.h"
+#include "mh4n/rooms.h"
 #include "mh4n/runtime.h"
 #include "mh4n/service.h"
 #include "mh4n/threads.h"
@@ -106,14 +111,20 @@ struct Fixture {
     ManualTimeSource* time = nullptr;
     std::unique_ptr<Runtime> runtime;
     std::vector<std::string> logged;
-    Fixture() {
-        auto source = std::make_unique<ManualTimeSource>();
-        time = source.get();
+    mutable std::mutex log_mutex;
+    explicit Fixture(bool manual = true) {
         RuntimeConfig config;
-        config.time = std::move(source);
+        if (manual) {
+            auto source = std::make_unique<ManualTimeSource>();
+            time = source.get();
+            config.time = std::move(source);
+        }
         runtime = std::make_unique<Runtime>(std::move(config));
         SetLogFilter(LogFilter(LogLevel::Info));
-        SetLogSink([this](const LogRecord& r) { logged.push_back(std::string(r.message)); });
+        SetLogSink([this](const LogRecord& r) {
+            const std::lock_guard lock(log_mutex);
+            logged.push_back(std::string(r.message));
+        });
     }
     ~Fixture() {
         runtime.reset();
@@ -121,6 +132,7 @@ struct Fixture {
         SetLogFilter(LogFilter(LogLevel::Info));
     }
     int LoggedCount(const std::string& needle) const {
+        const std::lock_guard lock(log_mutex);
         int n = 0;
         for (const std::string& line : logged) {
             n += line.find(needle) != std::string::npos ? 1 : 0;
@@ -845,7 +857,7 @@ TEST_CASE("nwm::UDS hosting with application data over 0xC8 bytes is fatal, as i
 
 // ---- connecting, disconnecting -------------------------------------------------------------------------------
 
-TEST_CASE("nwm::UDS ConnectNetwork stays Connecting and answers the timeout error 5 s later") {
+TEST_CASE("nwm::UDS ConnectNetwork answers the timeout after 5 s and returns to NotConnected") {
     Fixture f;
     TempDir dir;
     Result result = 0;
@@ -872,10 +884,10 @@ TEST_CASE("nwm::UDS ConnectNetwork stays Connecting and answers the timeout erro
     CHECK(result == kConnectTimeout);
     CHECK(elapsed >= NsToTicks(5000000000ull));
     CHECK(elapsed == NsToTicks(5000000000ull));
-    CHECK(st.status() == Connecting);  // Azahar never resets it after the timeout
+    CHECK(st.status() == NotConnected);
 }
 
-TEST_CASE("nwm::UDS ConnectToNetwork (deprecated, 0x09) stays Connecting and answers the timeout 5 s later") {
+TEST_CASE("nwm::UDS ConnectToNetwork (deprecated, 0x09) returns to NotConnected after timing out") {
     Fixture f;
     TempDir dir;
     std::vector<u32> reply;
@@ -902,7 +914,7 @@ TEST_CASE("nwm::UDS ConnectToNetwork (deprecated, 0x09) stays Connecting and ans
     CHECK(reply[0] == ipc::MakeHeader(0x0009, 1, 0));
     CHECK(reply[1] == kConnectTimeout);
     CHECK(elapsed == NsToTicks(5000000000ull));
-    CHECK(st.status() == Connecting);
+    CHECK(st.status() == NotConnected);
 }
 
 TEST_CASE("nwm::UDS DisconnectNetwork: as the host it fails and resets the status, else it succeeds and signals") {
@@ -1219,6 +1231,221 @@ TEST_CASE("nwm::UDS start-up puts the cfg MAC of the user folder in the shared p
     CHECK(status == 0);
     CHECK(seen == std::array<u8, 6>{0x18, 0x2A, 0x7B, 1, 2, 3});
     CHECK(f.runtime->Pages()->GetMacAddress() == seen);
+}
+
+TEST_CASE("nwm::UDS a guest leaves and rejoins while the other guest keeps the group") {
+    using namespace std::chrono_literals;
+    Fixture f;
+    TempDir dir;
+    std::atomic<u8> observer_total{0};
+    std::atomic<u16> observer_nodes{0};
+    rooms::Server server;
+    rooms::Client returning;
+    rooms::Client observer;
+    rooms::HostRequest host;
+    host.bind_address = "127.0.0.1";
+    host.port = 26272;
+    REQUIRE(server.Open(host));
+    const auto request = [&host](const char* nick, u8 id) {
+        rooms::JoinRequest join;
+        join.port = host.port;
+        join.nickname = nick;
+        join.console_id_hash = rooms::ConsoleIdHash(id);
+        join.preferred_mac = rooms::MacAddress{0x02, 0, 0, 0, 0, id};
+        return join;
+    };
+    const auto listen = [&](rooms::Client& client, bool observe) {
+        client.AddWifiListener([&client, &observer_total, &observer_nodes, observe](const rooms::WifiPacket& packet) {
+            if (packet.type == rooms::WifiPacket::Type::AssociationResponse) {
+                const auto response = nwm::ParseAssociationResponse(packet.data);
+                if (response && response->status == 0) {
+                    rooms::WifiPacket start;
+                    start.destination = packet.transmitter;
+                    start.channel = packet.channel;
+                    start.data = nwm::GenerateEapolStartFrame(response->association_id, nwm::ConnectionType::Client, {});
+                    client.SendWifi(std::move(start), packet.connection_id);
+                }
+            } else if (observe && packet.type == rooms::WifiPacket::Type::Data &&
+                       nwm::EapolFrameType(packet.data) == nwm::kEapolLogoffMagic) {
+                const auto snapshot = nwm::ParseEapolLogoffFrame(packet.data);
+                if (snapshot) {
+                    u16 nodes = 0;
+                    for (const auto& node : snapshot->nodes) {
+                        if (node.network_node_id > 0 && node.network_node_id <= nwm::kUdsMaxNodes) {
+                            nodes |= static_cast<u16>(1u << (node.network_node_id - 1));
+                        }
+                    }
+                    observer_nodes = nodes;
+                    observer_total = snapshot->connected_nodes;
+                }
+            }
+        });
+    };
+    listen(returning, false);
+    listen(observer, true);
+    auto& client = rooms::Default();
+    const int result = BootWith(f, dir, {}, [&] {
+        Guest g(*f.runtime);
+        Session s{g, OpenUds(g, ConnectSrv(g))};
+        Initialize(s, MakeBlock(g));
+        const auto local_mac = PageMac(*f.runtime);
+        const auto wait = [&g](auto ready) {
+            const auto end = std::chrono::steady_clock::now() + 2s;
+            do {
+                if (ready()) {
+                    return true;
+                }
+                std::this_thread::sleep_for(5ms);
+                g.Wait(g.NewEvent(), 1000000);
+            } while (std::chrono::steady_clock::now() < end);
+            return false;
+        };
+        REQUIRE(client.Join(request("UDS host", 1)));
+        REQUIRE(client.WaitJoined(2000));
+        const auto connection = client.WifiConnection();
+        REQUIRE(wait([&] { return PageMac(*f.runtime) == connection.mac; }));
+        REQUIRE(BeginHosting(g, s, 4) == kResultSuccess);
+        const auto authenticate = [&connection](rooms::Client& guest) {
+            rooms::WifiPacket auth;
+            auth.type = rooms::WifiPacket::Type::Authentication;
+            auth.destination = connection.mac;
+            auth.channel = 11;
+            auth.data = nwm::GenerateAuthenticationFrame(nwm::AuthenticationSeq::SEQ1);
+            return guest.SendWifi(std::move(auth));
+        };
+        REQUIRE(returning.Join(request("Returning guest", 2)));
+        REQUIRE(returning.WaitJoined(2000));
+        REQUIRE(authenticate(returning));
+        REQUIRE(wait([&] { return GetStatus(s).bitmask() == 0x03; }));
+        REQUIRE(observer.Join(request("Observer guest", 3)));
+        REQUIRE(observer.WaitJoined(2000));
+        REQUIRE(authenticate(observer));
+        REQUIRE(wait([&] { return GetStatus(s).bitmask() == 0x07 && observer_total == 3; }));
+        const auto native = platform::NativePlatform::Find(*f.runtime);
+        REQUIRE(native);
+        native->VoteEndSkip(true);
+        CHECK_FALSE(native->EndSkipAgreed());
+        CHECK(f.Logged("end skip detail: waiting for all Local Play votes"));
+        CHECK(f.Logged("02:00:00:00:00:03=no recent v2 presence"));
+        native->VoteEndSkip(false);
+
+        const auto previous = returning.WifiConnection();
+        returning.Leave();
+        REQUIRE(wait([&] { return GetStatus(s).bitmask() == 0x05 && observer_total == 2; }));
+        CHECK(f.Logged("peer 02:00:00:00:00:02 before disconnect"));
+        CHECK(f.Logged("reason peer left ENet roster"));
+        CHECK(f.Logged("map queued true, list queued true"));
+        CHECK(observer_nodes == 0x05);
+        CHECK(GetStatus(s).node(1) == 0);
+        REQUIRE(returning.Join(request("Returning guest", 2)));
+        REQUIRE(returning.WaitJoined(2000));
+        CHECK(returning.WifiConnection().mac == previous.mac);
+        CHECK(returning.WifiConnection().id != previous.id);
+        rooms::WifiPacket queued;
+        queued.destination = connection.mac;
+        CHECK_FALSE(returning.SendWifi(queued, previous.id));
+        REQUIRE(authenticate(returning));
+        REQUIRE(wait([&] { return GetStatus(s).bitmask() == 0x07 && observer_total == 3; }));
+        CHECK(observer_nodes == 0x07);
+
+        const auto binding = Bind(s, 1, 0x5F4, 1);
+        REQUIRE(binding[1] == kResultSuccess);
+        client.Leave();
+        REQUIRE(wait([&] { return PageMac(*f.runtime) == local_mac && GetStatus(s).status() == NotConnected; }));
+        CHECK(GetStatus(s).reason() == 4);
+        CHECK(GetStatus(s).bitmask() == 0);
+        CHECK(Signaled(g, binding[3]));
+        ExitProcess(*f.runtime);
+    });
+    client.Leave();
+    CHECK(result == 0);
+}
+
+TEST_CASE("nwm::UDS a guest returns to NotConnected when its host closes Local Play or leaves ENet") {
+    using namespace std::chrono_literals;
+    static constexpr u32 connected_as_client = 9;
+    Fixture f(false);
+    TempDir dir;
+    rooms::Server server;
+    rooms::Client host;
+    rooms::HostRequest room;
+    room.bind_address = "127.0.0.1";
+    room.port = 26273;
+    REQUIRE(server.Open(room));
+    rooms::JoinRequest join;
+    join.port = room.port;
+    join.nickname = "UDS host";
+    join.console_id_hash = rooms::ConsoleIdHash(1);
+    REQUIRE(host.Join(join));
+    REQUIRE(host.WaitJoined(2000));
+    const auto host_mac = host.WifiConnection().mac;
+    host.AddWifiListener([&host](const rooms::WifiPacket& packet) {
+        rooms::WifiPacket reply;
+        reply.destination = packet.transmitter;
+        reply.channel = packet.channel;
+        if (packet.type == rooms::WifiPacket::Type::Authentication &&
+            nwm::AuthenticationSeqNumber(packet.data) == static_cast<u16>(nwm::AuthenticationSeq::SEQ1)) {
+            reply.type = rooms::WifiPacket::Type::AssociationResponse;
+            reply.data = nwm::GenerateAssocResponseFrame(0, 1, 0);
+        } else if (packet.type == rooms::WifiPacket::Type::Data &&
+                   nwm::EapolFrameType(packet.data) == nwm::kEapolStartMagic) {
+            std::vector<nwm::NodeInfo> nodes(2);
+            nodes[0].network_node_id = 1;
+            nodes[1].network_node_id = 2;
+            reply.data = nwm::GenerateEapolLogoffFrame(packet.transmitter, 2, nodes, 4, 2);
+        } else {
+            return;
+        }
+        host.SendWifi(std::move(reply), packet.connection_id);
+    });
+    auto& client = rooms::Default();
+    const int result = BootWith(f, dir, {"--ms", "10000"}, [&] {
+        Guest g(*f.runtime);
+        Session s{g, OpenUds(g, ConnectSrv(g))};
+        Initialize(s, MakeBlock(g));
+        join.nickname = "UDS guest";
+        join.console_id_hash = rooms::ConsoleIdHash(2);
+        REQUIRE(client.Join(join));
+        REQUIRE(client.WaitJoined(2000));
+        const auto connection = client.WifiConnection();
+        std::vector<u8> info(0x108, 0);
+        std::copy(host_mac.begin(), host_mac.end(), info.begin());
+        info[0x6] = 11;
+        info[0x1D] = 4;
+        g.PutBytes(g.Scratch(0x100), info);
+        g.PutBytes(g.Scratch(0x300), {'p', 'a', 's', 's'});
+        const auto connect = [&] {
+            REQUIRE(s.CallResult({ipc::MakeHeader(0x001E, 2, 4), 1, 4, ipc::StaticBufferDesc(0x108, 0),
+                                  g.Scratch(0x100), ipc::StaticBufferDesc(4, 2), g.Scratch(0x300)}) == kResultSuccess);
+            CHECK(GetStatus(s).status() == connected_as_client);
+        };
+        const auto check_lost = [&] {
+            const auto end = std::chrono::steady_clock::now() + 2s;
+            auto state = GetStatus(s);
+            while (state.status() == connected_as_client && std::chrono::steady_clock::now() < end) {
+                g.Wait(g.NewEvent(), 10000000);
+                state = GetStatus(s);
+            }
+            CHECK(state.status() == NotConnected);
+            CHECK(state.reason() == 4);
+            CHECK(state.bitmask() == 0);
+            CHECK(client.WifiConnection().id == connection.id);
+            CHECK(PageMac(*f.runtime) == connection.mac);
+        };
+        connect();
+        rooms::WifiPacket close;
+        close.type = rooms::WifiPacket::Type::Deauthentication;
+        close.destination = connection.mac;
+        close.channel = 11;
+        REQUIRE(host.SendWifi(std::move(close)));
+        check_lost();
+        connect();
+        host.Leave();
+        check_lost();
+        ExitProcess(*f.runtime);
+    });
+    client.Leave();
+    CHECK(result == 0);
 }
 
 TEST_CASE("nwm::UDS start-up: the page follows another mac.txt, and a missing one is made and kept") {

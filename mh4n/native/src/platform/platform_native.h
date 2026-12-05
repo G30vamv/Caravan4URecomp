@@ -143,12 +143,16 @@ private:
     void SendEndSkipPresence();
     bool end_skip_vote_ = false;
     bool end_skip_group_ready_ = false;
+    u64 end_skip_connection_ = 0;
+    u64 end_skip_revision_ = 0;
     std::array<u8, 6> end_skip_host_{};
     std::vector<std::array<u8, 6>> end_skip_players_;
     EndVote end_skip_;
     std::chrono::steady_clock::time_point vote_linger_{};
     std::map<std::array<u8, 6>, EndVote> peers_;
+    u64 peers_connection_ = 0;
     std::string end_skip_logged_;
+    std::chrono::steady_clock::time_point end_skip_trace_at_{};
     std::uint64_t wifi_listener_ = 0;
     std::atomic<bool> stop_presence_{false};
     std::thread presence_;

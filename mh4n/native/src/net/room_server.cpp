@@ -58,6 +58,7 @@ struct Server::Impl {
         MacAddress mac_address{};
         UserData user_data;
         ENetPeer* peer = nullptr;
+        detail::PeerHistory history;
     };
 
     ENetHost* server = nullptr;
@@ -95,7 +96,7 @@ struct Server::Impl {
     void HandleWifiPacket(const ENetEvent& event);
     void HandleChat(const ENetEvent& event);
     void HandleGameInfo(const ENetEvent& event);
-    void HandleDisconnection(ENetPeer* client);
+    void HandleDisconnection(ENetPeer* client, u32 data);
     void SendStatusMessage(u8 type, const std::string& nickname, const std::string& username, const std::string& ip);
     void BroadcastRoomInformation();
     void SendCloseMessage();
@@ -107,7 +108,16 @@ struct Server::Impl {
 };
 
 void Server::Impl::Loop() {
+    auto next_sample = std::chrono::steady_clock::now() + std::chrono::seconds(1);
     while (open.load()) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= next_sample) {
+            const std::lock_guard lock(member_mutex);
+            for (RoomMember& member : members) {
+                member.history.Sample(member.peer);
+            }
+            next_sample = now + std::chrono::seconds(1);
+        }
         ENetEvent event;
         if (enet_host_service(server, &event, 5) > 0) {
             switch (event.type) {
@@ -140,7 +150,7 @@ void Server::Impl::Loop() {
                 enet_packet_destroy(event.packet);
                 break;
             case ENET_EVENT_TYPE_DISCONNECT:
-                HandleDisconnection(event.peer);
+                HandleDisconnection(event.peer, event.data);
                 break;
             case ENET_EVENT_TYPE_NONE:
             case ENET_EVENT_TYPE_CONNECT:
@@ -228,6 +238,9 @@ void Server::Impl::HandleJoinRequest(const ENetEvent& event) {
     }
 
     SendStatusMessage(kStatusMemberJoin, member.nickname, member.user_data.username, ip);
+    member.history.Sample(event.peer);
+    MH4N_LOG(Info, kLog, "[{}] ENet host port {} admitted peer {}", NetClock(), room_information.port,
+             FormatMac(member.mac_address));
     {
         std::lock_guard lock(member_mutex);
         members.push_back(std::move(member));
@@ -257,6 +270,8 @@ void Server::Impl::HandleModKick(const ENetEvent& event) {
             return;
         }
         SendType(target->peer, kIdHostKicked);
+        MH4N_LOG(Info, kLog, "[{}] ENet host port {} kicked peer {}; {}", NetClock(), room_information.port,
+                 FormatMac(target->mac_address), detail::PeerStats(target->peer));
         username = target->user_data.username;
         ip = AddressText(target->peer->address);
         enet_peer_disconnect(target->peer, 0);
@@ -285,6 +300,8 @@ void Server::Impl::HandleModBan(const ENetEvent& event) {
             return;
         }
         SendType(target->peer, kIdHostBanned);
+        MH4N_LOG(Info, kLog, "[{}] ENet host port {} banned peer {}; {}", NetClock(), room_information.port,
+                 FormatMac(target->mac_address), detail::PeerStats(target->peer));
         nickname = target->nickname;
         username = target->user_data.username;
         ip = AddressText(target->peer->address);
@@ -536,13 +553,20 @@ void Server::Impl::HandleGameInfo(const ENetEvent& event) {
     BroadcastRoomInformation();
 }
 
-void Server::Impl::HandleDisconnection(ENetPeer* client) {
+void Server::Impl::HandleDisconnection(ENetPeer* client, u32 data) {
     std::string nickname, username, ip;
     {
         std::lock_guard lock(member_mutex);
         const auto member = std::find_if(members.begin(), members.end(),
                                          [client](const RoomMember& m) { return m.peer == client; });
         if (member != members.end()) {
+            const auto peer = FormatMac(member->mac_address);
+            MH4N_LOG(Info, kLog, "[{}] ENet host port {} peer {} disconnected (enet data {})",
+                     NetClock(), room_information.port, peer, data);
+            for (const auto& sample : member->history.samples) {
+                MH4N_LOG(Info, kLog, "ENet host port {} peer {} before disconnect {}",
+                         room_information.port, peer, sample);
+            }
             nickname = member->nickname;
             username = member->user_data.username;
             ip = AddressText(member->peer->address);

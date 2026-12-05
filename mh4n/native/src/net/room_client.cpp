@@ -43,6 +43,11 @@ namespace mh4n::rooms {
 namespace {
 
 constexpr const char* kLog = "Network";
+constexpr u32 kConnectionTimeoutMs = 5000;  // ConnectionTimeoutMs
+constexpr std::size_t kMaxEvents = 256;
+constexpr std::size_t kNumChannels = 1;     // NumChannels
+
+}  // namespace
 
 // Wall-clock time of day, to line the guest's and the host's logs up by hour.
 std::string NetClock() {
@@ -58,6 +63,15 @@ std::string NetClock() {
     return fmt::format("{:02}:{:02}:{:02}.{:03}", tm.tm_hour, tm.tm_min, tm.tm_sec, ms);
 }
 
+std::string FormatMac(const MacAddress& mac) {
+    return fmt::format("{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+}
+
+using detail::Packet;
+using detail::PeerStats;
+
+namespace detail {
+
 std::string PeerStats(const ENetPeer* peer) {
     return fmt::format("rtt {} ms (var {}), lowest {} ms, loss {}%, lost {}/{} pkts, in flight {} B, state {}, "
                        "timeout {}/{}/{} ms, mtu {}",
@@ -66,15 +80,12 @@ std::string PeerStats(const ENetPeer* peer) {
                        peer->reliableDataInTransit, static_cast<int>(peer->state), peer->timeoutLimit,
                        peer->timeoutMinimum, peer->timeoutMaximum, peer->mtu);
 }
-constexpr u32 kConnectionTimeoutMs = 5000;  // ConnectionTimeoutMs
-constexpr std::size_t kMaxEvents = 256;
-constexpr std::size_t kNumChannels = 1;     // NumChannels
-
-}  // namespace
-
-using detail::Packet;
-
-namespace detail {
+void PeerHistory::Sample(const ENetPeer* peer) {
+    if (samples.size() == 12) {
+        samples.pop_front();
+    }
+    samples.push_back(fmt::format("[{}] {}", NetClock(), PeerStats(peer)));
+}
 
 bool EnsureEnet() {
     static const bool ok = [] {
@@ -120,6 +131,7 @@ struct Client::Impl {
     std::deque<Event> events;
     GameInfo game;
     std::string published_console;
+    std::map<u64, RoomListener> room_listeners;  // under mutex
 
     std::shared_ptr<Session> session;              // the current join
     std::shared_ptr<Session> pending;              // a join waiting for the console's ID
@@ -142,13 +154,25 @@ struct Client::Impl {
         }
         events.push_back(std::move(event));
     }
+    void NotifyRoom() const {
+        static const std::vector<Member> no_members;
+        const auto joined = JoinedSession();
+        const Connection connection = joined ? Connection{joined->id, mac} : Connection{};
+        for (const auto& [id, listener] : room_listeners) {
+            listener(connection, joined ? members : no_members);
+        }
+    }
     void SetState(State next) {
         if (state != next) {
+            const bool was_joined = state == State::Joined || state == State::Moderator;
             state = next;
             Event event;
             event.kind = Event::Kind::StateChanged;
             event.state = next;
             PushEvent(std::move(event));
+            if (was_joined != (next == State::Joined || next == State::Moderator)) {
+                NotifyRoom();
+            }
         }
         Touch();
     }
@@ -179,6 +203,19 @@ struct Client::Impl {
                 ++it;
             }
         }
+    }
+    void LeaveLocked() {
+        pending.reset();
+        waiting_for_console = false;
+        if (session != nullptr) {
+            session->stop = true;
+            leaving.push_back(std::move(session));
+        }
+        if (state != State::Idle) {
+            SetState(State::Idle);
+            ClearRoom();
+        }
+        ReapLeaving();
     }
 
     // ---- on the session's thread ----
@@ -253,6 +290,13 @@ void Client::Impl::Dispatch(const std::shared_ptr<Session>& s, const ENetPacket*
         if (!packet) {
             return;
         }
+        {
+            const std::lock_guard lock(mutex);
+            if (JoinedSession() != s) {
+                return;
+            }
+        }
+        wifi.connection_id = s->id;
         wifi.type = static_cast<WifiPacket::Type>(frame_type);
         Invoke(wifi);
         return;
@@ -326,6 +370,7 @@ void Client::Impl::Dispatch(const std::shared_ptr<Session>& s, const ENetPacket*
         event.kind = Event::Kind::RoomChanged;
         PushEvent(std::move(event));
         Touch();
+        NotifyRoom();
         return;
     }
     case kIdJoinSuccess:
@@ -333,7 +378,7 @@ void Client::Impl::Dispatch(const std::shared_ptr<Session>& s, const ENetPacket*
         MacAddress assigned{};
         packet >> assigned;
         std::lock_guard lock(mutex);
-        if (!Current(*s)) {
+        if (!packet || !Current(*s) || state != State::Joining) {
             return;
         }
         mac = assigned;
@@ -397,11 +442,19 @@ void Client::Impl::Loop(const std::shared_ptr<Session>& s, ENetHost* host, ENetP
         return Current(*s) && state != State::Idle;
     };
     auto last_stats = std::chrono::steady_clock::now();
+    auto next_sample = last_stats + std::chrono::seconds(1);
+    detail::PeerHistory history;
+    history.Sample(peer);
     while (!s->stop.load() && connected()) {
         const auto now = std::chrono::steady_clock::now();
+        if (now >= next_sample) {
+            history.Sample(peer);
+            next_sample = now + std::chrono::seconds(1);
+        }
         if (now - last_stats >= std::chrono::seconds(10)) {
             last_stats = now;
-            MH4N_LOG(Info, kLog, "[{}] net stats {}:{}: {}", NetClock(), this->host, port, PeerStats(peer));
+            MH4N_LOG(Info, kLog, "[{}] net stats {}:{}: {}", NetClock(), s->request.host, s->request.port,
+                     PeerStats(peer));
         }
         ENetEvent event;
         const int got = enet_host_service(host, &event, 5);
@@ -417,8 +470,11 @@ void Client::Impl::Loop(const std::shared_ptr<Session>& s, ENetHost* host, ENetP
                     SetState(State::Idle);
                     ClearRoom();
                     Fail(Error::LostConnection);
-                    MH4N_LOG(Info, kLog, "[{}] room {}:{}: the connection was lost (enet data {}); {}", NetClock(),
-                             this->host, port, event.data, PeerStats(peer));
+                    MH4N_LOG(Info, kLog, "[{}] room {}:{}: the connection was lost (enet data {}, session {})",
+                             NetClock(), s->request.host, s->request.port, event.data, s->id);
+                    for (const auto& sample : history.samples) {
+                        MH4N_LOG(Info, kLog, "ENet client session {} before disconnect {}", s->id, sample);
+                    }
                 }
                 return;  // the peer is gone: nothing to say goodbye to
             }
@@ -433,6 +489,9 @@ void Client::Impl::Loop(const std::shared_ptr<Session>& s, ENetHost* host, ENetP
             packets.swap(s->send_list);
         }
         for (const Packet& packet : packets) {
+            if (s->stop.load() && packet.Size() != 0 && packet.Data()[0] == kIdWifiPacket) {
+                continue;
+            }
             ENetPacket* out = enet_packet_create(packet.Data(), packet.Size(), ENET_PACKET_FLAG_RELIABLE);
             if (out != nullptr && enet_peer_send(peer, 0, out) != 0) {
                 enet_packet_destroy(out);
@@ -442,7 +501,7 @@ void Client::Impl::Loop(const std::shared_ptr<Session>& s, ENetHost* host, ENetP
             enet_host_flush(host);
         }
     }
-    MH4N_LOG(Info, kLog, "[{}] room {}:{}: leaving on our side (stop {}); {}", NetClock(), this->host, port,
+    MH4N_LOG(Info, kLog, "[{}] room {}:{}: leaving on our side (stop {}); {}", NetClock(), s->request.host, s->request.port,
              s->stop.load(), PeerStats(peer));
     // Flush what was queued last (a chat line sent just before leaving), then say goodbye.
     std::list<Packet> packets;
@@ -451,6 +510,9 @@ void Client::Impl::Loop(const std::shared_ptr<Session>& s, ENetHost* host, ENetP
         packets.swap(s->send_list);
     }
     for (const Packet& packet : packets) {
+        if (packet.Size() != 0 && packet.Data()[0] == kIdWifiPacket) {
+            continue;
+        }
         ENetPacket* out = enet_packet_create(packet.Data(), packet.Size(), ENET_PACKET_FLAG_RELIABLE);
         if (out != nullptr && enet_peer_send(peer, 0, out) != 0) {
             enet_packet_destroy(out);
@@ -578,9 +640,8 @@ bool Client::Join(const JoinRequest& request, std::string* error) {
         }
         return false;
     }
-    Leave();
     std::unique_lock lock(impl_->mutex);
-    impl_->ReapLeaving();
+    impl_->LeaveLocked();
     auto s = std::make_shared<Session>();
     s->id = impl_->next_session++;
     s->request = request;
@@ -610,18 +671,7 @@ bool Client::Join(const JoinRequest& request, std::string* error) {
 
 void Client::Leave() {
     std::lock_guard lock(impl_->mutex);
-    impl_->pending.reset();
-    impl_->waiting_for_console = false;
-    if (impl_->session != nullptr) {
-        impl_->session->stop = true;
-        impl_->leaving.push_back(std::move(impl_->session));
-        impl_->session.reset();
-    }
-    if (impl_->state != State::Idle) {
-        impl_->SetState(State::Idle);
-        impl_->ClearRoom();
-    }
-    impl_->ReapLeaving();
+    impl_->LeaveLocked();
 }
 
 bool Client::WaitJoined(int timeout_ms) {
@@ -645,6 +695,9 @@ Status Client::GetStatus() const {
     status.room = impl_->room;
     status.members = impl_->members;
     status.revision = impl_->revision;
+    if (const auto s = impl_->JoinedSession()) {
+        status.connection_id = s->id;
+    }
     return status;
 }
 
@@ -755,10 +808,22 @@ void Client::RemoveWifiListener(u64 id) {
     impl_->listeners.erase(id);
 }
 
-bool Client::SendWifi(WifiPacket wifi) {
+u64 Client::AddRoomListener(RoomListener listener) {
+    const u64 id = impl_->next_listener++;
+    std::lock_guard lock(impl_->mutex);
+    impl_->room_listeners.emplace(id, std::move(listener));
+    return id;
+}
+
+void Client::RemoveRoomListener(u64 id) {
+    std::lock_guard lock(impl_->mutex);
+    impl_->room_listeners.erase(id);
+}
+
+bool Client::SendWifi(WifiPacket wifi, std::optional<u64> expected_connection) {
     std::lock_guard lock(impl_->mutex);
     const auto s = impl_->JoinedSession();
-    if (s == nullptr) {
+    if (s == nullptr || (expected_connection && s->id != *expected_connection)) {
         return false;
     }
     wifi.transmitter = impl_->mac;
@@ -769,12 +834,17 @@ bool Client::SendWifi(WifiPacket wifi) {
     return true;
 }
 
-std::optional<MacAddress> Client::RoomMac() const {
+Client::Connection Client::WifiConnection() const {
     std::lock_guard lock(impl_->mutex);
-    if (impl_->state == State::Joined || impl_->state == State::Moderator) {
-        return impl_->mac;
+    if (const auto s = impl_->JoinedSession()) {
+        return {s->id, impl_->mac};
     }
-    return std::nullopt;
+    return {};
+}
+
+std::optional<MacAddress> Client::RoomMac() const {
+    const Connection connection = WifiConnection();
+    return connection.id ? std::optional{connection.mac} : std::nullopt;
 }
 
 // ---- the process's client and helpers -----------------------------------------------------------------------------

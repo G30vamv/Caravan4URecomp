@@ -64,6 +64,8 @@ constexpr u64 kMh4uUsa = 0x0004000000126300;      ///< MH4U's program ids (the r
 constexpr u64 kMh4uEurope = 0x0004000000126100;
 
 using MacAddress = std::array<u8, 6>;
+std::string FormatMac(const MacAddress& mac);
+std::string NetClock();  ///< local time with milliseconds, for correlating room and UDS logs
 /// Asks the room to give this member a MAC address of its own (the default).
 constexpr MacAddress kNoPreferredMac = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
 /// 802.11's broadcast address: a frame for it goes to every other member.
@@ -142,6 +144,7 @@ struct WifiPacket {
     MacAddress transmitter{};
     MacAddress destination{};
     u8 channel = 0;
+    u64 connection_id = 0;  ///< local receive metadata, never sent over the wire
 };
 
 // ---- the room client --------------------------------------------------------------------------------------------
@@ -225,6 +228,7 @@ struct Status {
     RoomInformation room;
     std::vector<Member> members; ///< every member, this client included
     u64 revision = 0;            ///< changes whenever anything above changes
+    u64 connection_id = 0;       ///< current admitted connection, or zero
     // the room this process hosts
     bool hosting = false;
     u16 hosted_port = 0;
@@ -276,7 +280,17 @@ public:
     void RemoveWifiListener(u64 id);
     /// Sends a frame to the room, from this client's room MAC address (the transmitter is set). False when not in a
     /// room (Joined or Moderator), as Azahar's SendPacket drops it.
-    bool SendWifi(WifiPacket packet);
+    bool SendWifi(WifiPacket packet, std::optional<u64> expected_connection = std::nullopt);
+    struct Connection {
+        u64 id = 0;
+        MacAddress mac{};
+    };
+    using RoomListener = std::function<void(Connection, const std::vector<Member>&)>;
+    /// Called when the admitted connection or member list changes. Listeners may enqueue work but must not call Client.
+    u64 AddRoomListener(RoomListener listener);
+    void RemoveRoomListener(u64 id);
+    /// The admitted connection ID and assigned MAC from the same snapshot. The ID changes on every rejoin.
+    Connection WifiConnection() const;
     /// The MAC address the room gave this client, when it is in one.
     std::optional<MacAddress> RoomMac() const;
 
