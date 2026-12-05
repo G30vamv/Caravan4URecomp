@@ -152,6 +152,7 @@ HudPlacement HudPlacementOf(const HudView& view, float width, float height);
 // Every text is already in the language.
 struct SetupView {
     bool open = false;
+    bool progress_only = false;
     int stage = 0;                     // 0 choose the files, 1 working, 2 failed, 3 done
     std::string title, intro, base_label, update_label, base_path, update_path, placeholder, hint;
     std::string browse, primary, secondary;  // the words of the buttons ("" = no such button)

@@ -35,6 +35,7 @@
 #include "gpu/backend/rhi.h"
 #include "gpu/backend/sync/sync.h"
 #include "gpu/backend/vulkan_access.h"
+#include "gpu/pipeline/caching_provider.h"
 #ifdef C4U_D3D12_RHI
 #include "gpu/backend/d3d12_access.h"
 #endif
@@ -71,8 +72,10 @@
 #include "monster_hp.h"
 #include "ingame_menu.h"
 #include "setup_ui.h"
+#include "shader_preparation.h"
 
 namespace rhi = ::mh4n::gpu::rhi;
+namespace pipeline = ::mh4n::gpu::pipeline;
 namespace pr = ::mh4n::present;
 namespace sc = ::mh4n::swapchain;
 namespace sl = ::mh4n::screen_layout;
@@ -178,11 +181,11 @@ std::atomic<int> g_popup_corner{3};   // Port::ScreenOverlay::Corner: 0 top left
 
 // Once the display GPU exists (the `devices` phase), the presenter becomes one of its screen sinks and the runtime is
 // kept for the input.
+std::atomic<bool> g_window_closing{false};
 void AttachWindow(mh4n::Runtime& rt) {
-    if (auto* display = pr::FindDisplay(rt.Interfaces().gpu)) {
-        display->AddScreenSink(g_presenter.load());
-    } else {
-        std::fprintf(stderr, "mh4u-win: the GPU shows no screens: nothing will be drawn\n");
+    if (auto* presenter = g_presenter.load()) {
+        if (auto* display = pr::FindDisplay(rt.Interfaces().gpu)) display->AddScreenSink(presenter);
+        else std::fprintf(stderr, "mh4u-win: the GPU shows no screens: nothing will be drawn\n");
     }
     if (auto live = mh4n::input_live::Find(rt)) {
         live->SetFilter([](mh4n::InputState state) {
@@ -195,6 +198,7 @@ void AttachWindow(mh4n::Runtime& rt) {
     }
     const std::lock_guard<std::recursive_mutex> guard(g_runtime_mutex);
     g_runtime.store(&rt);
+    if (g_window_closing.load()) rt.RequestExit(0, "the window is closing");
 }
 MH4N_REGISTER(mh4n::BootStep, "zz.win.window", mh4n::BootStep{mh4n::Phase::Started, AttachWindow});
 
@@ -1358,6 +1362,11 @@ int main(int argc, char** argv) {
     {
         int count = 0;
         if (wchar_t** wide = CommandLineToArgvW(GetCommandLineW(), &count)) {
+            if (count > 1 && std::wcscmp(wide[1], L"--shader-capture") == 0) {
+                const int status = count == 8 ? shader_preparation::Capture(wide + 2) : 2;
+                LocalFree(wide);
+                return status;
+            }
             if (count > 1 && std::wcscmp(wide[1], L"--saves") == 0) {
                 std::vector<std::string> args;
                 for (int i = 2; i < count; ++i) args.push_back(u8p::Utf8(std::filesystem::path(wide[i])));
@@ -2058,6 +2067,7 @@ int main(int argc, char** argv) {
     };
 
     std::thread game_thread;
+    std::atomic<bool> collecting_shaders{false}, cancel_shader_collection{false};
     const auto user_path = [&] { return std::filesystem::path(WideFromUtf8(user_folder())); };
     const auto start_game = [&] {
         if (!user_folder().empty()) {  // (claim_saves came first) a backup of the saves as they are
@@ -2092,10 +2102,31 @@ int main(int argc, char** argv) {
             if (a == "0:fps=display") a = "0:fps=" + std::to_string(DisplayHz(window));
             if (a == "0:fps=unlimited") a = "0:fps=1000";  // no limit in practice: the game runs as fast as it can
         }
+        const auto cache_root = user_path() / L"cache";
+        const auto cache_target = cache_root / (use_d3d12 ? L"pipelines-d3d12" : L"pipelines");
+        const bool custom_cache = Has(args, "--pipeline-dir") || Has(args, "--pipeline-seed-dir") ||
+                                  Has(args, "--no-pipeline-files") || Has(args, "--no-pipeline-list") ||
+                                  Has(args, "--pipeline-provider");
         if (use_d3d12 && !user_folder().empty()) {
-            const auto dir = (user_path() / L"cache" / L"pipelines-d3d12").u8string();
-            const std::string utf8(dir.begin(), dir.end());
-            give("--pipeline-dir", utf8.c_str());
+            give("--pipeline-dir", u8p::Utf8(cache_target).c_str());
+        }
+        bool prepare_catalogue = false;
+        std::filesystem::path source_catalogue;
+        if (!args_from_command_line && !user_folder().empty()) {
+            if (on(ini.Get("shader_precompile"), true) && !Has(args, "--warm") && !Has(args, "--no-ubershader")) {
+                args.emplace_back("--warm");
+            }
+            const auto catalogue = std::filesystem::path(WideFromUtf8(ini.exedir)) / L"shader-catalogues" /
+                                   (use_d3d12 ? L"d3d12" : L"vulkan");
+            if (!custom_cache && Has(args, "--warm") && !pipeline::HasCompatiblePipelineList(cache_target)) {
+                if (pipeline::HasCompatiblePipelineList(catalogue)) {
+                    give("--pipeline-seed-dir", u8p::Utf8(catalogue).c_str());
+                } else {
+                    prepare_catalogue = PathExists(ini.Get("game")) && PathExists(ini.Get("code"));
+                    const auto other = cache_root / (use_d3d12 ? L"pipelines" : L"pipelines-d3d12");
+                    if (prepare_catalogue && pipeline::HasCompatiblePipelineList(other)) source_catalogue = other;
+                }
+            }
         }
         give("--audio", "sdl");
         give("--input-source", "live");
@@ -2123,7 +2154,23 @@ int main(int argc, char** argv) {
         // the runner stops after 10 s of game time unless told otherwise; --frames alone means no time limit
         // (what the Android app does)
         if (!Has(args, "--ms") && !Has(args, "--frames")) give("--frames", "4000000000");
-        game_thread = std::thread([args] {
+        collecting_shaders.store(prepare_catalogue);
+        game_thread = std::thread([&, args, prepare_catalogue, cache_target, source_catalogue,
+                                   game_path = u8p::PathOf(ini.Get("game")), code_path = u8p::PathOf(ini.Get("code")),
+                                   device = WideFromUtf8((*backend)->Caps().device_name)] {
+            if (prepare_catalogue) {
+                try {
+                    shader_preparation::Prepare(cache_target, source_catalogue, use_d3d12, device, game_path,
+                                                code_path, cancel_shader_collection);
+                } catch (const std::exception& error) {
+                    std::fprintf(stderr, "mh4u-win: shader catalogue preparation: %s\n", error.what());
+                }
+                collecting_shaders.store(false);
+            }
+            if (g_window_closing.load()) {
+                g_game_done.store(true);
+                return;
+            }
             std::vector<const char*> argv_game;
             for (const auto& a : args) argv_game.push_back(a.c_str());
             const mh4n::Options options = mh4n::ParseOptions("runner", static_cast<int>(argv_game.size()), argv_game.data());
@@ -2985,6 +3032,8 @@ int main(int argc, char** argv) {
         }
     };
 
+    pipeline::StartupWarmupProgress shown_warmup;
+    bool shown_collection = false;
     while (running) {
         pump_hid();
         {   // (which kind of controller there is, once a second: the world map's hint names its North button)
@@ -3019,6 +3068,11 @@ int main(int argc, char** argv) {
         }
         SDL_Event event;
         while (SDL_PollEvent(&event)) {
+            if ((shown_collection || shown_warmup.total) && event.type == SDL_EVENT_KEY_DOWN && event.key.key == SDLK_ESCAPE) {
+                cancel_shader_collection.store(true);
+                pipeline::SkipStartupWarmup();
+                continue;
+            }
             const bool moving_panels = g_cursor.moving_panel.load() >= 0;
             const bool menu_open = menu.open || moving_panels;  // as the event found it
             if (setup_active) setup.OnEvent(event, window);
@@ -3215,6 +3269,34 @@ int main(int argc, char** argv) {
                 if (setup.QuitRequested()) running = false;
                 else if (setup.Finished()) finish_setup();
             }
+        }
+        const auto warmup = pipeline::GetStartupWarmupProgress();
+        const bool collecting = collecting_shaders.load();
+        if (!setup_active && (collecting != shown_collection || warmup.total != shown_warmup.total ||
+                              warmup.completed != shown_warmup.completed)) {
+            if (collecting || warmup.total) {
+                const bool es = g_cursor.hud_spanish.load();
+                ingame::SetupView view;
+                view.open = true;
+                view.progress_only = true;
+                view.stage = 1;
+                if (collecting) {
+                    view.step = es ? "Generando catálogo de shaders" : "Building shader catalogue";
+                    view.eta = es ? "Esc para omitir este paso" : "Esc to skip this step";
+                } else {
+                    view.step = es ? "Preparando shaders" : "Preparing shaders";
+                    view.eta = std::to_string(warmup.completed) + " / " + std::to_string(warmup.total) +
+                               (es ? " · Esc para seguir en segundo plano" : " · Esc to continue in the background");
+                    view.progress = static_cast<float>(warmup.completed) / static_cast<float>(warmup.total);
+                }
+                menu_overlay.SetSetup(true, std::move(view));
+                if (!shown_collection && !shown_warmup.total) (*presenter)->Publish(TestFrame(sequence++));
+            } else {
+                menu_overlay.SetSetup(false, {});
+            }
+            shown_warmup = warmup;
+            shown_collection = collecting;
+            (*presenter)->RequestRedraw();
         }
         if (game) typing.Update(window, mapper);
         if (g_cursor.moving_panel.load() >= 0 && (panel_stick_x != 0 || panel_stick_y != 0) && SDL_GetTicks() >= panel_repeat_at) {
@@ -3419,6 +3501,9 @@ int main(int argc, char** argv) {
     };
     shutdown_step("the window loop ended");
     if (game_thread.joinable()) {
+        g_window_closing.store(true);
+        cancel_shader_collection.store(true);
+        pipeline::SkipStartupWarmup();
         {
             const std::lock_guard<std::recursive_mutex> rt_guard(g_runtime_mutex);
             if (mh4n::Runtime* rt = g_runtime.load()) {

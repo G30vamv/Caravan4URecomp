@@ -593,9 +593,21 @@ private:
 
     void BuildSetup(const SetupView& v, float sw, float sh, float dt) {
         if (!v.open) return;
-        const SetupLayout s = SetupLayoutOf(sw, sh);
+        SetupLayout s = SetupLayoutOf(sw, sh);
         const Layout& l = s.l;
         const float u = l.u;
+        if (v.progress_only) {
+            s.l.panel.y1 = s.eta_y + 30.0f * u;
+            const float shift = (sh - s.l.panel.y0 - s.l.panel.y1) / 2;
+            s.l.panel.y0 += shift;
+            s.l.panel.y1 += shift;
+            s.l.header.y0 += shift;
+            s.l.header.y1 += shift;
+            s.step_y += shift;
+            s.eta_y += shift;
+            s.bar.y0 += shift;
+            s.bar.y1 += shift;
+        }
         bool moving = false;
         fade_ = Approach(fade_, 1.0f, dt, 10.0f);
         if (fade_ > 0.995f) fade_ = 1.0f; else moving = true;
@@ -640,6 +652,11 @@ private:
             p.Write(p.text, 17.0f * u, s.hint.x0, (s.hint.y0 + s.hint.y1) / 2, Align::Left, C(kCream, 0.6f * fade), v.hint.c_str());
         } else if (v.stage == 1 || v.stage == 3) {
             p.Write(font_, 26.0f * u, l.header.x0, s.step_y, Align::Left, C(kGold, fade), v.step.c_str());
+            if (v.progress_only && v.progress < 0) {
+                p.Write(p.text, 19.0f * u, l.header.x0, s.eta_y, Align::Left, C(kCream, 0.75f * fade), v.eta.c_str());
+                if (moving && redraw_) redraw_();
+                return;
+            }
             const float target = v.progress < 0 ? 0.0f : std::clamp(v.progress, 0.0f, 1.0f);
             setup_progress_ = Approach(setup_progress_, target, dt, 6.0f);
             if (std::fabs(setup_progress_ - target) > 0.002f) moving = true; else setup_progress_ = target;
@@ -652,6 +669,10 @@ private:
             std::snprintf(percent, sizeof percent, "%d%%", static_cast<int>(std::lround(setup_progress_ * 100.0f)));
             p.Write(font_, 24.0f * u, l.header.x1, (s.bar.y0 + s.bar.y1) / 2, Align::Right, C(kBlue, fade), percent);
             p.Write(p.text, 19.0f * u, l.header.x0, s.eta_y, Align::Left, C(kCream, 0.75f * fade), v.eta.c_str());
+            if (v.progress_only) {
+                if (moving && redraw_) redraw_();
+                return;
+            }
             // what the tool says, the last lines
             p.Fill(s.log, 8.0f * u, C(kWell, 0.7f * fade));
             p.Frame(s.log, 8.0f * u, C(kBlueDeep, fade), 1.0f);

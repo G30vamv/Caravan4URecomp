@@ -64,6 +64,7 @@ namespace mh4n::gpu::pipeline {
 
 struct CachingOptions {
     std::filesystem::path folder;  // empty: no files
+    std::filesystem::path seed_folder;  // optional local catalogue for a fresh cache
     bool list = true;
     bool driver_cache = true;
     bool spirv_cache = true;
@@ -81,6 +82,7 @@ struct CachingOptions {
     bool use_fallback = true;
     u32 fallback_per_window = 0;  // 0: no limit
     bool warm = false;
+    u32 warm_budget_ms = 0;  // 0: wait for the entire list
     bool force_ubershader = false;
     u32 workers = 0;  // 0: from the core count
     u32 save_seconds = 20;
@@ -99,6 +101,15 @@ struct CachingStats {
 };
 
 class CachingProvider;
+
+struct StartupWarmupProgress {
+    u64 completed = 0;
+    u64 total = 0;
+};
+
+StartupWarmupProgress GetStartupWarmupProgress();
+void SkipStartupWarmup();
+bool HasCompatiblePipelineList(const std::filesystem::path& folder);
 
 // Made directly by the tests; `--gpu native` makes it through the registry (kCachingProviderName).
 std::unique_ptr<native::PipelineProvider> MakeCachingProvider(const native::ProviderHost& host, const CachingOptions& options);

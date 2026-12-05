@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <tuple>
 #include <chrono>
 #include <condition_variable>
@@ -31,6 +32,8 @@ using native::PipelineReadiness;
 
 constexpr char kLog[] = "Pipelines";
 constexpr u64 kFileVersion = 1;
+std::atomic<u64> warm_total{0}, warm_completed{0};
+std::atomic<bool> skip_warmup{false};
 
 enum class BuildState { New, Queued, Building, Ready, Failed };
 enum class Queue { Urgent, Startup };
@@ -105,7 +108,7 @@ public:
         }
     }
 
-    void Load(const Records& records) {
+    void Load(const Records& records, bool imported = false) {
         for (const auto& record : records) {
             constexpr size_t kHashSize = 24;
             if (record.size() <= kHashSize || (record.size() - kHashSize) % sizeof(u32) != 0) {
@@ -128,6 +131,7 @@ public:
                     word = in.Read<u32>();
                 }
                 words_ += words.size();
+                if (imported) ++revision_;
             }
         }
     }
@@ -197,17 +201,34 @@ public:
     }
 
     void Start() {
+        const bool warming = options_.warm && stats_.listed != 0;
+        foreground_warmup_ = warming;
+        const auto start = Clock::now();
+        if (warming) {
+            warm_completed.store(0);
+            warm_total.store(stats_.listed);
+        }
         for (u32 i = 0; i < worker_count_; ++i) {
             workers_.emplace_back([this, i](std::stop_token stop) { Worker(stop, i); });
         }
-        if (options_.warm) {
+        if (warming) {
+            std::unique_lock lock(mutex_);
+            const auto deadline = options_.warm_budget_ms ? start + std::chrono::milliseconds(options_.warm_budget_ms)
+                                                          : Clock::time_point::max();
+            const auto keep_waiting = [&] { return !skip_warmup.load() && Clock::now() < deadline; };
             if (worker_count_ == 0) {
-                std::unique_lock lock(mutex_);
-                while (!startup_.empty()) {
+                while (!startup_.empty() && keep_waiting()) {
                     Build(lock, *startup_.front(), false);
                 }
+            } else {
+                while (stats_.precompiled < stats_.listed && keep_waiting()) {
+                    idle_.wait_until(lock, std::min(deadline, Clock::now() + std::chrono::milliseconds(50)));
+                }
             }
-            WaitIdle();
+            MH4N_LOG(Info, kLog, "startup warmup: {}/{} attempted, {} failed in {:.0f} ms",
+                     stats_.precompiled, stats_.listed, stats_.failures, Milliseconds(Clock::now() - start));
+            foreground_warmup_ = false;
+            warm_total.store(0);
         }
         if (!options_.folder.empty() && options_.save_seconds != 0) {
             saver_ = std::jthread([this](std::stop_token stop) { Saver(stop); });
@@ -474,6 +495,7 @@ private:
     std::list<Entry*> urgent_, startup_;
     size_t active_ = 0;
     size_t startup_fallbacks_ = 0;
+    bool foreground_warmup_ = false;
     u32 next_order_ = 0;
     native::ProviderCounters counters_;
     CachingStats stats_;
@@ -547,7 +569,9 @@ void CachingProvider::Build(std::unique_lock<std::mutex>& lock, Entry& entry, bo
         if (entry.key.IsFallback()) {
             --startup_fallbacks_;
         }
-        if (++stats_.precompiled == stats_.listed) {
+        ++stats_.precompiled;
+        if (foreground_warmup_) warm_completed.store(stats_.precompiled);
+        if (stats_.precompiled == stats_.listed) {
             MH4N_LOG(Info, kLog, "the list is compiled ({} pipelines)", stats_.listed);
             period_builds_ = 0;
             period_ms_ = 0;
@@ -560,10 +584,9 @@ void CachingProvider::Build(std::unique_lock<std::mutex>& lock, Entry& entry, bo
 }
 
 void CachingProvider::Worker(std::stop_token stop, u32 index) {
-    const bool can_precompile = options_.warm || worker_count_ == 1 || index != 0;
     std::unique_lock lock(mutex_);
     const auto startup_ready = [&] {
-        return can_precompile && !startup_.empty() &&
+        return (foreground_warmup_ || worker_count_ == 1 || index != 0) && !startup_.empty() &&
                (startup_fallbacks_ == 0 || startup_.front()->key.IsFallback());
     };
     while (work_.wait(lock, stop, [&] { return !urgent_.empty() || startup_ready(); }) && !stop.stop_requested()) {
@@ -621,9 +644,18 @@ void CachingProvider::Load() {
     if (!options_.list) {
         return;
     }
+    auto list_folder = options_.folder;
+    Records keys;
+    if (ReadRecords(list_folder / "keys.bin", kKindKeys, kFileVersion, native::kPipelineKeyVersion, keys) != ReadStatus::Ok) {
+        list_folder = options_.seed_folder;
+        if (list_folder.empty() ||
+            ReadRecords(list_folder / "keys.bin", kKindKeys, kFileVersion, native::kPipelineKeyVersion, keys) != ReadStatus::Ok) {
+            return;
+        }
+    }
     std::unordered_set<u64> sources;
     if (host_.load_vertex_source &&
-        ReadRecords(options_.folder / "vertex.bin", kKindVertex, kFileVersion, host_.vertex_source_version, records) ==
+        ReadRecords(list_folder / "vertex.bin", kKindVertex, kFileVersion, host_.vertex_source_version, records) ==
             ReadStatus::Ok) {
         for (const auto& record : records) {
             if (const auto id = host_.load_vertex_source(record)) {
@@ -632,11 +664,8 @@ void CachingProvider::Load() {
         }
     }
 
-    if (ReadRecords(options_.folder / "keys.bin", kKindKeys, kFileVersion, native::kPipelineKeyVersion, records) != ReadStatus::Ok) {
-        return;
-    }
     std::vector<Entry*> listed;
-    for (const auto& record : records) {
+    for (const auto& record : keys) {
         disk::Reader in(record);
         const u32 uses = in.Read<u32>();
         const u32 order = in.Read<u32>();
@@ -655,6 +684,14 @@ void CachingProvider::Load() {
                 listed.push_back(&entry);
             }
         }
+    }
+    if (list_folder != options_.folder && !entries_.empty()) {
+        ++list_revision_;
+        if (options_.spirv_cache &&
+            ReadRecords(list_folder / "spirv.bin", kKindSpirv, kFileVersion, host_.spirv_compiler_version, records) == ReadStatus::Ok) {
+            spirv_.Load(records, true);
+        }
+        MH4N_LOG(Info, kLog, "loaded local shader catalogue ({} pipelines)", entries_.size());
     }
     stats_.listed = listed.size();
     std::ranges::stable_sort(listed, [](const Entry* a, const Entry* b) {
@@ -756,6 +793,9 @@ CachingOptions CachingOptionsFrom(const Options& options, bool force_ubershader)
         } else if (auto user = options.Get("--user"); user && !user->empty()) {
             cache.folder = std::filesystem::path(std::u8string(user->begin(), user->end())) / "cache" / "pipelines";
         }
+        if (auto dir = options.Get("--pipeline-seed-dir")) {
+            cache.seed_folder = std::filesystem::path(std::u8string(dir->begin(), dir->end()));
+        }
     }
     cache.list = !options.Has("--no-pipeline-list");
     cache.driver_cache = !options.Has("--no-driver-cache");
@@ -778,11 +818,32 @@ CachingOptions CachingOptionsFrom(const Options& options, bool force_ubershader)
     cache.warm = options.Has("--warm");
     cache.force_ubershader = force_ubershader;
     try {
+        cache.warm_budget_ms = static_cast<u32>(std::min<u64>(options.GetUInt("--warm-budget-ms"), 600000));
+    } catch (const OptionError& error) {
+        MH4N_LOG(Error, kLog, "--warm-budget-ms: {}", error.what());
+    }
+    try {
         cache.workers = static_cast<u32>(std::min<u64>(options.GetUInt("--pipeline-workers"), 16));
     } catch (const OptionError& error) {
         MH4N_LOG(Error, kLog, "--pipeline-workers: {}", error.what());
     }
     return cache;
+}
+
+StartupWarmupProgress GetStartupWarmupProgress() {
+    const auto total = warm_total.load();
+    return {std::min(warm_completed.load(), total), total};
+}
+
+void SkipStartupWarmup() {
+    skip_warmup.store(true);
+}
+
+bool HasCompatiblePipelineList(const std::filesystem::path& folder) {
+    Records keys;
+    return !folder.empty() &&
+           ReadRecords(folder / "keys.bin", kKindKeys, kFileVersion, native::kPipelineKeyVersion, keys) == ReadStatus::Ok &&
+           !keys.empty();
 }
 
 std::unique_ptr<native::PipelineProvider> MakeCachingProvider(const native::ProviderHost& host, const CachingOptions& options) {
@@ -829,9 +890,11 @@ MH4N_CACHE_OPTION("--no-pipeline-list", "", "disable the pipeline list");
 MH4N_CACHE_OPTION("--no-spirv-cache", "", "disable shader binary caching");
 MH4N_CACHE_OPTION("--no-ubershader", "", "compile missing pipelines on the renderer thread");
 MH4N_CACHE_OPTION("--pipeline-dir", "DIR", "pipeline cache directory");
+MH4N_CACHE_OPTION("--pipeline-seed-dir", "DIR", "local shader catalogue used when no compatible pipeline list exists");
 MH4N_CACHE_OPTION("--pipeline-wait", "", "wait for pipeline builds during rendering");
 MH4N_CACHE_OPTION("--pipeline-workers", "N", "pipeline compilation worker count");
 MH4N_CACHE_OPTION("--warm", "", "compile the pipeline list before the first draw");
+MH4N_CACHE_OPTION("--warm-budget-ms", "N", "maximum foreground shader warmup time (0 waits for the entire list)");
 
 #undef MH4N_CACHE_OPTION
 
