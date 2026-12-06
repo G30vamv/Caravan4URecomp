@@ -24,6 +24,7 @@
 #include "mh4n/log.h"
 #include "mh4n/rooms.h"
 #include "net_internal.h"
+#include "link_watch.h"
 #include "packet.h"
 
 namespace mh4n::rooms {
@@ -59,6 +60,7 @@ struct Server::Impl {
         UserData user_data;
         ENetPeer* peer = nullptr;
         detail::PeerHistory history;
+        detail::LinkWatch watch;
     };
 
     ENetHost* server = nullptr;
@@ -108,15 +110,18 @@ struct Server::Impl {
 };
 
 void Server::Impl::Loop() {
-    auto next_sample = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    auto next_history = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    auto next_watch = std::chrono::steady_clock::now();
     while (open.load()) {
         const auto now = std::chrono::steady_clock::now();
-        if (now >= next_sample) {
+        if (now >= next_watch) {
             const std::lock_guard lock(member_mutex);
             for (RoomMember& member : members) {
-                member.history.Sample(member.peer);
+                member.watch.Sample(member.peer);
+                if (now >= next_history) member.history.Sample(member.peer);
             }
-            next_sample = now + std::chrono::seconds(1);
+            if (now >= next_history) next_history = now + std::chrono::seconds(1);
+            next_watch = now + std::chrono::milliseconds(50);
         }
         ENetEvent event;
         if (enet_host_service(server, &event, 5) > 0) {
@@ -209,6 +214,7 @@ void Server::Impl::HandleJoinRequest(const ENetEvent& event) {
     member.console_id_hash = console_id_hash;
     member.nickname = nickname;
     member.peer = event.peer;
+    member.watch = detail::LinkWatch(fmt::format("room link to {} ({})", nickname, AddressText(event.peer->address)));
     // (the lobby's check of the token: Azahar's NullBackend gives empty user data)
 
     // MH4U port: the host's rights go to the host's checked name (a lobby vouched for it), or to the host's own

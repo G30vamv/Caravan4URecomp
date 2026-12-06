@@ -3,6 +3,7 @@
 add_subdirectory("${MH4N_ROOT}/third_party/enet" "${CMAKE_CURRENT_BINARY_DIR}/enet")
 mh4n_module(
     SOURCES
+        link_watch.cpp
         lobby.cpp
         packet.cpp
         room_client.cpp

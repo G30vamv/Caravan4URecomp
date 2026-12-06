@@ -36,6 +36,7 @@
 #include "mh4n/log.h"
 #include "mh4n/rooms.h"
 #include "net_internal.h"
+#include "link_watch.h"
 #include "packet.h"
 
 namespace mh4n::rooms {
@@ -444,6 +445,7 @@ void Client::Impl::Loop(const std::shared_ptr<Session>& s, ENetHost* host, ENetP
     auto last_stats = std::chrono::steady_clock::now();
     auto next_sample = last_stats + std::chrono::seconds(1);
     detail::PeerHistory history;
+    detail::LinkWatch watch(fmt::format("room link to {}:{}", s->request.host, s->request.port));
     history.Sample(peer);
     while (!s->stop.load() && connected()) {
         const auto now = std::chrono::steady_clock::now();
@@ -458,6 +460,7 @@ void Client::Impl::Loop(const std::shared_ptr<Session>& s, ENetHost* host, ENetP
         }
         ENetEvent event;
         const int got = enet_host_service(host, &event, 5);
+        watch.Sample(peer);
         if (got > 0) {
             switch (event.type) {
             case ENET_EVENT_TYPE_RECEIVE:
