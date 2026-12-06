@@ -14,7 +14,7 @@ I built Caravan4URecomp to make it easy to return to the Gathering Hall on PC. S
 
 **[Download for Windows](https://github.com/G30vamv/Caravan4URecomp/releases/latest)** · [Release notes](https://github.com/G30vamv/Caravan4URecomp/releases) · [Leer en español](#español)
 
-**Current release: 0.8.0.** Shader preloading and the launcher preview are part of the upcoming 0.9.0.
+**Current release: 0.9.0.**
 
 Caravan4URecomp is my Windows port of [4u-native](https://github.com/khorne-hub/4u-native) by khorne-hub. It is a **modified
 version**: it is not the official 4u-native, and it is not made or endorsed by khorne-hub. All the hard work (the
@@ -102,7 +102,7 @@ Hice Caravan4URecomp para que volver al salón de reunión sea sencillo en PC. P
 
 **[Descargar para Windows](https://github.com/G30vamv/Caravan4URecomp/releases/latest)** · [Notas de versiones](https://github.com/G30vamv/Caravan4URecomp/releases) · [English](#caravan4urecomp)
 
-**Versión pública actual: 0.8.0.** La precarga de shaders y la vista previa del launcher corresponden a la próxima 0.9.0.
+**Versión pública actual: 0.9.0.**
 
 Caravan4URecomp es mi port para Windows de [4u-native](https://github.com/khorne-hub/4u-native), de khorne-hub. Es una
 **versión modificada**: no es la oficial ni está hecha ni respaldada por khorne-hub. El trabajo difícil (el recompilador,

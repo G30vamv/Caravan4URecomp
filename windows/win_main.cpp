@@ -1415,7 +1415,8 @@ int main(int argc, char** argv) {
     Ini ini;
     {
         const char* base = SDL_GetBasePath();
-        ini.Load(std::string(base ? base : "") + "Caravan4URecomp.ini");
+        const char* settings = SDL_getenv("MH4U_SETTINGS_FILE");
+        ini.Load(settings && *settings ? settings : std::string(base ? base : "") + "Caravan4URecomp.ini");
     }
     MigrateHudParts(ini);
     // which file was read and what it says: the first thing to look at when a change "was not applied"
