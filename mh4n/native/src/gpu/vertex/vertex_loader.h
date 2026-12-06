@@ -164,6 +164,7 @@ struct VertexBuffer {
     // memory (`source_stride` bytes each, packed); CopyTo writes what `data` would hold (Bytes() bytes).
     const u8* source = nullptr;
     u32 source_stride = 0;
+    u32 source_address = 0;
 
     size_t Bytes() const {
         return source != nullptr ? static_cast<size_t>(stride) * vertex_count + kVertexTailPadding : data.size();
@@ -206,6 +207,8 @@ struct LoadedDraw {
     // ... and the list in guest memory, as the PICA reads it (8 or 16-bit), valid while the guest memory is
     const u8* index_source = nullptr;
     bool index_source_u16 = false;
+    u32 index_source_address = 0;
+    u64 index_source_bytes = 0;
 };
 
 struct VertexCounters {

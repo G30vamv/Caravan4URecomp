@@ -1003,7 +1003,7 @@ struct Ini {
         static const Group kGroups[] = {
             {"Game", {"game", "code", "user", "options"}},
             {"Video", {"scale", "fullscreen", "width", "height", "display", "vsync", "fps", "steady", "effects", "aspect", "widescreen", "mode",
-                       "touch_show", "popup_size", "popup_corner", "hide_help", "antialiasing", "bloom", "motion_blur", "depth_of_field", "radial_blur", "haze", "dither", "fov", "fps_counter", "graphics_backend", "frame_generation", "pace", "gpu_thread", "shader_fallback","hd_textures", "hd_texture_max", "gpu", "upscaler", "fsr_quality"}},
+                       "touch_show", "popup_size", "popup_corner", "hide_help", "antialiasing", "bloom", "motion_blur", "depth_of_field", "radial_blur", "haze", "dither", "fov", "fps_counter", "graphics_backend", "frame_generation", "pace", "gpu_thread", "geometry_cache", "shader_fallback","hd_textures", "hd_texture_max", "gpu", "upscaler", "fsr_quality"}},
             {"Audio", {"volume"}},
             {"Controls", {"kick", "target", "skip_end", "skip_end_hold", "skip_key", "skip_pad", "map_key", "map_pad", "circle_pad_pro", "mouse_camera", "hid_pads", "hidhide_ask"}},
             {"Online", {"nick", "join_address", "host_port", "lobby", "online_touch"}},
@@ -1432,6 +1432,9 @@ int main(int argc, char** argv) {
     const auto on = [](const std::string& v, bool fallback) {
         return v.empty() ? fallback : (v != "off" && v != "0" && v != "false");
     };
+    if (!on(ini.Get("geometry_cache"), true) && !std::getenv("MH4N_VERTEX_CACHE_MB")) {
+        _putenv_s("MH4N_VERTEX_CACHE_MB", "0");
+    }
     double seconds = 0;  // 0: until the window is closed
     bool vsync = on(ini.Get("vsync"), true);
     bool mouse_camera = on(ini.Get("mouse_camera"), false);

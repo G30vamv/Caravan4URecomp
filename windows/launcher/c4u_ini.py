@@ -18,7 +18,7 @@ _GROUPS = (
     ("Video", ("scale", "fullscreen", "width", "height", "display", "vsync",
                "fps", "steady", "effects", "aspect", "widescreen", "mode", "touch_show",
                "popup_size", "popup_corner", "hide_help", "antialiasing", "bloom", "motion_blur", "depth_of_field",
-               "radial_blur", "haze", "dither", "fov", "fps_counter", "graphics_backend", "frame_generation", "pace", "gpu_thread", "shader_fallback",
+               "radial_blur", "haze", "dither", "fov", "fps_counter", "graphics_backend", "frame_generation", "pace", "gpu_thread", "geometry_cache", "shader_fallback",
                "hd_textures", "hd_texture_max", "gpu")),
     ("Audio", ("volume",)),
     ("Controls", ("kick", "target", "skip_end", "skip_end_hold", "skip_key", "skip_pad", "map_key", "map_pad", "circle_pad_pro", "mouse_camera",

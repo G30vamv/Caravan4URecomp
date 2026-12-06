@@ -249,6 +249,9 @@ private:
                     bool flip_y, bool uniforms_changed);
     rhi::Recorder& Recording();
     void ReserveVertexSpace(u64 bytes);
+    std::optional<u64> CacheGeometry(MemoryRange range, std::span<const u8> bytes, u32 stride,
+                                     u64 upload_bytes, u32 alignment, const vertex::VertexBuffer* vertices = nullptr);
+    void InvalidateGeometry(MemoryRange range);
     bool UploadVertices(DrawDesc& draw, const vertex::LoadedDraw& loaded,
                         std::array<rhi::VertexBufferBinding, rhi::kMaxVertexBindings>& buffers);
     bool PreparePull(DrawDesc& draw, const pica::DrawCall& source, rhi::Recorder& recorder);
@@ -297,6 +300,15 @@ private:
     std::unique_ptr<fragment::TableRings> tables_;
     std::unique_ptr<fragment::FragmentUniformRing> fragment_uniforms_;
     std::unique_ptr<rhi::Ring> uniforms_, vertices_, staging_;
+    struct GeometryEntry {
+        MemoryRange source;
+        u64 offset;
+        std::vector<u8> contents;
+    };
+    std::map<std::array<u64, 5>, GeometryEntry> geometry_cache_;
+    u64 geometry_cache_bytes_ = 0, geometry_cache_used_ = 0;
+    u64 geometry_vertex_hits_ = 0, geometry_index_hits_ = 0, geometry_reused_bytes_ = 0;
+    u64 geometry_misses_ = 0, geometry_invalidations_ = 0, geometry_resets_ = 0;
     std::unique_ptr<rhi::BindingArena> fixup_sets_;
     std::shared_ptr<rhi::Pipeline> flip_pipeline_;
     std::vector<std::shared_ptr<rhi::Pipeline>> recorded_quaternions_;

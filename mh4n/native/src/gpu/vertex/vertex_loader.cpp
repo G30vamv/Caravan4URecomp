@@ -73,6 +73,7 @@ struct ArrayLayout {
     u32 offset = 0;
     u32 stride = 0;
     const u8* data = nullptr;
+    u32 address = 0;
 };
 
 struct AttributeLayout {
@@ -168,6 +169,7 @@ bool LoadAttributes(Host& host, const pica::DrawCall& draw, LoadedDraw& out, u32
         if (src.data == nullptr) {
             return false;
         }
+        src.address = static_cast<u32>(address);
         bindings[array] = buffer_count++;
     }
 
@@ -184,11 +186,13 @@ bool LoadAttributes(Host& host, const pica::DrawCall& draw, LoadedDraw& out, u32
         buffer.per_instance = false;
         buffer.source = src.data;
         buffer.source_stride = src.stride;
+        buffer.source_address = src.address;
         if (copy_vertices) {
             buffer.data.resize(buffer.Bytes());
             buffer.CopyTo(buffer.data.data());
             buffer.source = nullptr;
             buffer.source_stride = 0;
+            buffer.source_address = 0;
         } else {
             buffer.data.clear();
         }
@@ -208,6 +212,7 @@ bool LoadAttributes(Host& host, const pica::DrawCall& draw, LoadedDraw& out, u32
     constant_buffer.per_instance = true;
     constant_buffer.source = nullptr;
     constant_buffer.source_stride = 0;
+    constant_buffer.source_address = 0;
     constant_buffer.data.assign(static_cast<size_t>(constant_buffer.stride) + kVertexTailPadding, 0);
     constexpr pica::Vec4f missing{{0.0f, 0.0f, 0.0f, 1.0f}};
     std::memcpy(constant_buffer.data.data(), missing.c, kFloat4Bytes);
@@ -313,11 +318,15 @@ void VertexLoader::LoadInto(Host& host, const pica::DrawCall& draw, LoadedDraw& 
     u32 vertex_count = count;
     if (indexed) {
         const u32 width = draw.index_u16 ? 2 : 1;
-        index_source = MapRange(host, u64{draw.vertex_base_address} + draw.index_offset, u64{count} * width);
+        const u64 address = u64{draw.vertex_base_address} + draw.index_offset;
+        const u64 bytes = u64{count} * width;
+        index_source = MapRange(host, address, bytes);
         if (index_source == nullptr) {
             drop(LoadStatus::Unmapped);
             return;
         }
+        out.index_source_address = static_cast<u32>(address);
+        out.index_source_bytes = bytes;
         indices_.resize(count);
         u32 low = std::numeric_limits<u32>::max();
         u32 high = 0;

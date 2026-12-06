@@ -33,6 +33,8 @@ constexpr u32 kColorAddress = 0x11D;
 constexpr u32 kBufferDimensions = 0x11E;
 constexpr MemoryRange kAllMemory{0, u64{1} << 32};
 constexpr u64 kVertexRingBytes = 16 * kMiB;
+constexpr u64 kGeometryCacheMb = 24;
+constexpr u64 kGeometryCacheMinBytes = 512;
 constexpr auto kVertexRingUsage = rhi::BufferUsage::Vertex | rhi::BufferUsage::Index | rhi::BufferUsage::Storage;
 
 using P = rhi::PicaFormat;
@@ -261,7 +263,18 @@ bool Renderer::Init() {
     auto uniforms = CreateUploadRing(*backend_, "PICA vertex uniforms", 2 * kMiB, kMiB,
                                      rhi::BufferUsage::Uniform | rhi::BufferUsage::Storage);
     if (!uniforms) return fail("PICA vertex uniforms", uniforms.error());
-    auto vertices = CreateUploadRing(*backend_, "PICA vertices", kVertexRingBytes, kMiB, kVertexRingUsage);
+    const char* cache_setting = std::getenv("MH4N_VERTEX_CACHE_MB");
+    const u64 cache_mb = cache_setting ? std::strtoull(cache_setting, nullptr, 10) : kGeometryCacheMb;
+    geometry_cache_bytes_ = std::min<u64>(cache_mb, 256) * kMiB;
+    const u64 range = backend_->Caps().max_storage_buffer_range;
+    if (range && range < kVertexRingBytes + geometry_cache_bytes_) {
+        geometry_cache_bytes_ = range > kVertexRingBytes ? (range - kVertexRingBytes) / kMiB * kMiB : 0;
+    }
+    auto vertices = backend_->CreateRing(kVertexRingBytes, kVertexRingUsage, "PICA vertices", geometry_cache_bytes_);
+    if (!vertices) {
+        geometry_cache_bytes_ = 0;
+        vertices = CreateUploadRing(*backend_, "PICA vertices", kVertexRingBytes, kMiB, kVertexRingUsage);
+    }
     if (!vertices) return fail("PICA vertices", vertices.error());
 
     // A surface at a high internal resolution is tens of MiB. Large uploads can also use the existing staging fallback.
@@ -273,6 +286,7 @@ bool Renderer::Init() {
     fragment_uniforms_ = std::move(*fragment_uniforms);
     uniforms_ = std::move(*uniforms);
     vertices_ = std::move(*vertices);
+    MH4N_LOG(Info, "NativeGpu", "PICA geometry cache: {} MiB", geometry_cache_bytes_ / kMiB);
     staging_ = std::move(*staging);
     if (pull_fixup_) fixup_sets_ = std::make_unique<rhi::BindingArena>(backend_);
     const auto native_table = reinterpret_cast<PicaNativeTableFunction>(host_.CodeSymbol(PICA_NATIVE_TABLE_SYMBOL));
@@ -330,6 +344,45 @@ void Renderer::ReserveVertexSpace(u64 bytes) {
     Recording();
 }
 
+std::optional<u64> Renderer::CacheGeometry(MemoryRange range, std::span<const u8> bytes, u32 stride,
+                                           u64 upload_bytes, u32 alignment, const vertex::VertexBuffer* vertices) {
+    if (!geometry_cache_bytes_ || bytes.size() < kGeometryCacheMinBytes || upload_bytes > geometry_cache_bytes_) {
+        return std::nullopt;
+    }
+    const std::array<u64, 5> key{range.address, range.size, bytes.size(), stride, upload_bytes};
+    const auto existing = geometry_cache_.find(key);
+    if (existing != geometry_cache_.end() &&
+        std::memcmp(existing->second.contents.data(), bytes.data(), bytes.size()) == 0) {
+        ++(vertices ? geometry_vertex_hits_ : geometry_index_hits_);
+        geometry_reused_bytes_ += upload_bytes;
+        return existing->second.offset;
+    }
+    const u64 at = (geometry_cache_used_ + alignment - 1) / alignment * alignment;
+    if (at + upload_bytes > geometry_cache_bytes_) {
+        return std::nullopt;
+    }
+    const u64 offset = vertices_->Size() + at;
+    auto& buffer = *vertices_->GetBuffer();
+    u8* dest = buffer.Mapped().data() + offset;
+    if (vertices) {
+        vertices->CopyTo(dest);
+    } else {
+        std::memcpy(dest, bytes.data(), bytes.size());
+        std::memset(dest + bytes.size(), 0, upload_bytes - bytes.size());
+    }
+    buffer.Flush(offset, upload_bytes);
+    geometry_cache_.insert_or_assign(key, GeometryEntry{range, offset, {bytes.begin(), bytes.end()}});
+    geometry_cache_used_ = at + upload_bytes;
+    ++geometry_misses_;
+    return offset;
+}
+
+void Renderer::InvalidateGeometry(MemoryRange range) {
+    geometry_invalidations_ += std::erase_if(geometry_cache_, [range](const auto& item) {
+        return item.second.source.Overlaps(range);
+    });
+}
+
 bool Renderer::UploadUniforms(DrawDesc& draw, const pica::PicaState& state, bool flip_y, bool changed) {
     const auto alignment = backend_->Caps().uniform_buffer_offset_alignment;
     if (draw.vertex.kind == VertexStageKind::Translated && !draw.vs_pica_uniforms.buffer &&
@@ -354,6 +407,14 @@ bool Renderer::UploadVertices(DrawDesc& draw, const vertex::LoadedDraw& loaded,
     for (size_t i = 0; i < loaded.buffers.size(); ++i) {
         const auto& source = loaded.buffers[i];
         const auto bytes = source.Bytes();
+        if (geometry_cache_bytes_ && source.source) {
+            const size_t length = size_t{source.source_stride} * source.vertex_count;
+            if (const auto offset = CacheGeometry({source.source_address, length}, {source.source, length},
+                                                  source.stride, bytes, alignment, &source)) {
+                buffers[i] = {buffer, *offset};
+                continue;
+            }
+        }
         auto dest = vertices_->Map(bytes, alignment);
         if (!dest) return false;
         source.CopyTo(dest->data.data());
@@ -368,13 +429,20 @@ bool Renderer::UploadVertices(DrawDesc& draw, const vertex::LoadedDraw& loaded,
 
     const auto bytes = loaded.index_data.size();
     const auto padded = (bytes + 3) & ~size_t{3};
-    auto dest = vertices_->Map(padded, 4);
-    if (!dest) return false;
-    std::memcpy(dest->data.data(), loaded.index_data.data(), bytes);
-    std::memset(dest->data.data() + bytes, 0, padded - bytes);
-    if (!vertices_->Commit(padded)) return false;
+    const auto cached = loaded.index_source
+        ? CacheGeometry({loaded.index_source_address, loaded.index_source_bytes}, loaded.index_data, 0, padded, 4)
+        : std::nullopt;
+    if (cached) {
+        draw.index_offset = *cached;
+    } else {
+        auto dest = vertices_->Map(padded, 4);
+        if (!dest) return false;
+        std::memcpy(dest->data.data(), loaded.index_data.data(), bytes);
+        std::memset(dest->data.data() + bytes, 0, padded - bytes);
+        if (!vertices_->Commit(padded)) return false;
+        draw.index_offset = dest->offset;
+    }
     draw.index_buffer = buffer;
-    draw.index_offset = dest->offset;
     draw.first = 0;
     switch (loaded.index_type) {
     case vertex::IndexType::U8: draw.index_type = rhi::IndexType::U8; break;
@@ -716,6 +784,7 @@ void Renderer::Draw(const pica::DrawCall& source, bool touch_shown) {
 
 void Renderer::NotifyWrite(MemoryRange range, bool cpu_flush) {
     SubmitDraws();
+    InvalidateGeometry(range);
     if (cpu_flush) {
         MaterializeScreens(range, true);
         surfaces_.WriteBack(range, nullptr, true);
@@ -727,6 +796,7 @@ void Renderer::NotifyWrite(MemoryRange range, bool cpu_flush) {
 
 void Renderer::InvalidateGuestRange(MemoryRange range) {
     PrepareMemory(range);
+    InvalidateGeometry(range);
     surfaces_.Invalidate(range);
     textures_.Notify(range);
 }
@@ -738,6 +808,8 @@ void Renderer::WriteBack() {
 void Renderer::Reset() {
     SubmitDraws();
     if (last_submission_) backend_->WaitIdle(last_submission_);
+    geometry_cache_.clear();
+    geometry_cache_used_ = 0;
     surfaces_.Clear();
     textures_.Reset();
     screens_.clear();
@@ -758,7 +830,21 @@ void Renderer::Reset() {
 
 void Renderer::FrameTick() {
     textures_.NextFrame();
-    if (++frame_ticks_ % 1800 != 0) return;
+    ++frame_ticks_;
+    // Never overwrite persistent uploads while a submitted draw can still read them.
+    if (geometry_cache_bytes_ && geometry_cache_used_ >= geometry_cache_bytes_ * 7 / 8) {
+        SubmitDraws();
+        if (last_submission_) backend_->WaitIdle(last_submission_);
+        geometry_cache_.clear();
+        geometry_cache_used_ = 0;
+        ++geometry_resets_;
+    }
+    if (geometry_cache_bytes_ && frame_ticks_ % 600 == 0) {
+        MH4N_LOG(Info, "NativeGpu", "PICA geometry cache: {} vertex and {} index hits, {} KiB reused, {} uploads, {} invalidations, {} resets (total)",
+                 geometry_vertex_hits_, geometry_index_hits_, geometry_reused_bytes_ >> 10, geometry_misses_,
+                 geometry_invalidations_, geometry_resets_);
+    }
+    if (frame_ticks_ % 1800 != 0) return;
     const auto memory = backend_->Memory();
     u64 images = 0, bytes = 0;
     textures_.Stats(images, bytes);
