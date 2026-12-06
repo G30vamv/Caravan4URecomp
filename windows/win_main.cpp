@@ -22,6 +22,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include "vulkan_fault_trace.h"
 #include <map>
 #include <memory>
 #include <optional>
@@ -1008,7 +1009,7 @@ struct Ini {
             {"Controls", {"kick", "target", "skip_end", "skip_end_hold", "skip_key", "skip_pad", "map_key", "map_pad", "circle_pad_pro", "mouse_camera", "hid_pads", "hidhide_ask"}},
             {"Online", {"nick", "join_address", "host_port", "lobby", "online_touch"}},
             {"Mods", {"monster_hp", "qol_hold_gather", "qol_flex_cancel", "qol_sharpen_cancel", "qol_rewards_no_limit", "rewards_send_all", "key_quests", "invincible", "inf_items", "inf_sharpness", "trace_hits", "damage_mult", "damage_meter", "monster_hp_size", "monster_hp_pos", "monster_hp_x", "monster_hp_y", "damage_meter_x", "damage_meter_y", "monster_hp_percent", "monster_size", "monster_parts", "hud_scale", "hud_parts", "hud_scale_clock", "hud_scale_bars", "hud_scale_sharpness", "hud_scale_party", "hud_scale_map", "hud_scale_target", "hud_scale_items"}},
-            {"Other", {"language", "discord_presence", "auto_backup", "trace_panels"}},
+            {"Other", {"language", "discord_presence", "auto_backup", "trace_panels", "trace_vulkan_fault"}},
         };
         std::vector<std::string> out;
         std::size_t first = 0;
@@ -1794,6 +1795,15 @@ int main(int argc, char** argv) {
     // black. A desktop card uses the allocator's own (256 MiB) blocks.
     if (!std::getenv("MH4N_VMA_BLOCK_MB")) _putenv_s("MH4N_VMA_BLOCK_MB", "0");
     rhi::BackendOptions backend_options;
+    std::shared_ptr<VulkanFaultTrace> fault_trace;
+    if (ini.Get("trace_vulkan_fault") == "on") {
+        const auto folder = user_folder();
+        const auto profile = folder.empty() ? graphics_dir / "game" / "user" : u8p::PathOf(folder);
+        const auto stamp = std::chrono::system_clock::now().time_since_epoch().count();
+        const auto name = "crash-vulkan-" + std::to_string(stamp) + "-" + std::to_string(GetCurrentProcessId()) + ".txt";
+        fault_trace = std::make_shared<VulkanFaultTrace>(profile / "log" / name);
+        backend_options.vulkan_fault_report = [fault_trace](const std::string& line) { fault_trace->Fault(line); };
+    }
 #ifdef C4U_FIDELITYFX_EXPERIMENT
     const bool fg_vulkan = has_dll(L"amd_fidelityfx_vk.dll");
     const bool fg_d3d12 = has_dll(L"amd_fidelityfx_dx12.dll");
@@ -2069,6 +2079,7 @@ int main(int argc, char** argv) {
         SendInput(state);
     };
 
+    if (fault_trace) fault_trace->Phase(false, "window loop");
     std::thread game_thread;
     std::atomic<bool> collecting_shaders{false}, cancel_shader_collection{false};
     const auto user_path = [&] { return std::filesystem::path(WideFromUtf8(user_folder())); };
@@ -2161,6 +2172,7 @@ int main(int argc, char** argv) {
         game_thread = std::thread([&, args, prepare_catalogue, cache_target, source_catalogue,
                                    game_path = u8p::PathOf(ini.Get("game")), code_path = u8p::PathOf(ini.Get("code")),
                                    device = WideFromUtf8((*backend)->Caps().device_name)] {
+            if (fault_trace) fault_trace->Phase(true, "preparing game");
             if (prepare_catalogue) {
                 try {
                     shader_preparation::Prepare(cache_target, source_catalogue, use_d3d12, device, game_path,
@@ -2180,10 +2192,13 @@ int main(int argc, char** argv) {
             int status = 2;
             if (options.ok()) {
                 mh4n::Runtime runtime;
+                if (fault_trace) fault_trace->Phase(true, "runtime running");
                 status = runtime.Boot(options);
+                if (fault_trace) fault_trace->Phase(true, "runtime returned; acquiring shutdown lock");
                 const std::lock_guard<std::recursive_mutex> guard(g_runtime_mutex);
                 g_runtime.store(nullptr);  // (before the runtime is destroyed: the shell may still be using it)
             }
+            if (fault_trace) fault_trace->Phase(true, "runtime destroyed");
             std::printf("mh4u-win: the game ended with status %d\n", status);
             g_game_status.store(status);
             g_runtime.store(nullptr);
@@ -3499,6 +3514,7 @@ int main(int argc, char** argv) {
     // the closing, with the time of each step (a game that is slow to close can still hold the audio when the next one opens)
     const auto shutdown_start = std::chrono::steady_clock::now();
     const auto shutdown_step = [&](const char* what) {
+        if (fault_trace) fault_trace->Phase(false, what);
         std::printf("mh4u-win: closing +%lld ms: %s\n", static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - shutdown_start).count()), what);
         std::fflush(stdout);
     };
@@ -3507,6 +3523,7 @@ int main(int argc, char** argv) {
         g_window_closing.store(true);
         cancel_shader_collection.store(true);
         pipeline::SkipStartupWarmup();
+        if (fault_trace) fault_trace->Phase(false, "requesting runtime shutdown lock");
         {
             const std::lock_guard<std::recursive_mutex> rt_guard(g_runtime_mutex);
             if (mh4n::Runtime* rt = g_runtime.load()) {

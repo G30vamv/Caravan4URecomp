@@ -275,6 +275,7 @@ Backend::Impl::~Impl() {
 #endif
     if (device != nullptr && device->vk != VK_NULL_HANDLE) {
         vkDeviceWaitIdle(device->vk);
+        if (marker_buffer) vmaDestroyBuffer(device->allocator, marker_buffer, marker_allocation);
     }
     // Members go in reverse order: the other modules' slots, the framebuffers, the lists, the semaphore,
     // the queue, the device, then the instance.
@@ -570,6 +571,13 @@ Result<std::shared_ptr<Backend>> CreateBackend(std::shared_ptr<Instance> instanc
         }
         extensions.push_back(VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME);
     }
+    if (options.vulkan_fault_report && probe.caps.api_version >= MakeApi(1, 1)) {
+        extensions.push_back(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
+        if (probe.extensions.count(VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME))
+            extensions.push_back(VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME);
+        else
+            extensions.push_back(VK_AMD_BUFFER_MARKER_EXTENSION_NAME);
+    }
     extras.optionalExtensions = extensions;
     // (timeline semaphores only on Vulkan 1.2: plume enables them as core, without VK_KHR_timeline_semaphore, so on a 1.1
     // driver vkGetSemaphoreCounterValue was null, a crash at the first frame on an Adreno 730 (4u-native issue #1); 1.1 uses fences)
@@ -608,6 +616,38 @@ Result<std::shared_ptr<Backend>> CreateBackend(std::shared_ptr<Instance> instanc
     impl->device_owner = std::move(device_owner);
     impl->device = device;
     impl->enabled_extensions = device->enabledExtensionNames;
+    impl->fault_report = options.vulkan_fault_report;
+    if (impl->fault_report) {
+        const auto enabled = [&](const char* ext) {
+            return std::find(impl->enabled_extensions.begin(), impl->enabled_extensions.end(), ext) != impl->enabled_extensions.end();
+        };
+        if (enabled(VK_EXT_DEVICE_FAULT_EXTENSION_NAME))
+            impl->get_fault = reinterpret_cast<PFN_vkGetDeviceFaultInfoEXT>(vkGetDeviceProcAddr(device->vk, "vkGetDeviceFaultInfoEXT"));
+        if (enabled(VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME)) {
+            impl->set_checkpoint = reinterpret_cast<PFN_vkCmdSetCheckpointNV>(vkGetDeviceProcAddr(device->vk, "vkCmdSetCheckpointNV"));
+            impl->get_checkpoints = reinterpret_cast<PFN_vkGetQueueCheckpointDataNV>(vkGetDeviceProcAddr(device->vk, "vkGetQueueCheckpointDataNV"));
+        }
+        if (enabled(VK_AMD_BUFFER_MARKER_EXTENSION_NAME)) {
+            auto write = reinterpret_cast<PFN_vkCmdWriteBufferMarkerAMD>(vkGetDeviceProcAddr(device->vk, "vkCmdWriteBufferMarkerAMD"));
+            VkBufferCreateInfo buffer{};
+            buffer.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+            buffer.size = 2 * sizeof(uint32_t);
+            buffer.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+            VmaAllocationCreateInfo alloc{};
+            alloc.usage = VMA_MEMORY_USAGE_AUTO;
+            alloc.requiredFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+            alloc.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT | VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT;
+            VmaAllocationInfo memory{};
+            if (write && vmaCreateBuffer(device->allocator, &buffer, &alloc, &impl->marker_buffer,
+                                         &impl->marker_allocation, &memory) == VK_SUCCESS) {
+                impl->mapped_markers = static_cast<uint32_t*>(memory.pMappedData);
+                std::fill_n(impl->mapped_markers, 2, 0u);
+                impl->write_marker = write;
+            }
+        }
+        MH4N_LOG(Info, "RHI", "Vulkan fault trace enabled: driver report {}, GPU markers {}",
+                 impl->get_fault != nullptr, impl->write_marker ? "AMD" : impl->set_checkpoint ? "NV" : "unavailable");
+    }
     if (extras.queueGlobalPriority != 0) {
         const bool given = std::any_of(impl->enabled_extensions.begin(), impl->enabled_extensions.end(), [](const auto& e) {
             return std::string_view(e).find("global_priority") != std::string_view::npos;

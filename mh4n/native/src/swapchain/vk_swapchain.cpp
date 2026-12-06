@@ -247,6 +247,7 @@ AcquireResult VkSwapchain::Acquire(u64 timeout_ns, s32 forced) {
         out.status = AcquireStatus::OutOfDate;
         return out;
     default:
+        rhi::TraceSwapchainError(*backend_, "vkAcquireNextImageKHR", result);
         MH4N_LOG(Error, kLog, "vkAcquireNextImageKHR failed with {}", static_cast<int>(result));
         out.status = AcquireStatus::Failed;
         return out;
@@ -272,6 +273,10 @@ bool VkSwapchain::WaitAcquired(u64 timeout_ns) {
                 fence_pending_ = false;
                 return true;
             }
+            if (status == VK_ERROR_DEVICE_LOST) {
+                rhi::TraceSwapchainError(*backend_, "vkGetFenceStatus (acquire)", status);
+                return false;
+            }
             if (std::chrono::steady_clock::now() >= end) {
                 return false;
             }
@@ -279,6 +284,7 @@ bool VkSwapchain::WaitAcquired(u64 timeout_ns) {
         }
     }
     const VkResult result = vkWaitForFences(handles_.device, 1, &acquire_fence_, VK_TRUE, timeout_ns);
+    if (result == VK_ERROR_DEVICE_LOST) rhi::TraceSwapchainError(*backend_, "vkWaitForFences (acquire)", result);
     if (result == VK_SUCCESS) {
         fence_pending_ = false;
         return true;
@@ -329,6 +335,7 @@ PresentStatus VkSwapchain::SubmitAndPresent(const PresentParams& params) {
         rhi::QueueLock lock(*backend_);
         result = vkQueueSubmit(handles_.queue, 1, &submit, VK_NULL_HANDLE);
         if (result != VK_SUCCESS) {
+            rhi::TraceSwapchainError(*backend_, "vkQueueSubmit (the present's signal)", result);
             MH4N_LOG(Error, kLog, "vkQueueSubmit (the present's signal) failed with {}", static_cast<int>(result));
             return PresentStatus::Failed;
         }
@@ -348,6 +355,7 @@ PresentStatus VkSwapchain::SubmitAndPresent(const PresentParams& params) {
     case VK_ERROR_OUT_OF_DATE_KHR:
     case VK_ERROR_SURFACE_LOST_KHR: return PresentStatus::OutOfDate;
     default:
+        rhi::TraceSwapchainError(*backend_, "vkQueuePresentKHR", result);
         MH4N_LOG(Error, kLog, "vkQueuePresentKHR failed with {}", static_cast<int>(result));
         return PresentStatus::Failed;
     }
@@ -357,7 +365,9 @@ s32 VkSwapchain::WaitForPresent(u64 present_id, u64 timeout_ns) {
     if (vkWaitForPresentKHR == nullptr) {
         return VK_ERROR_EXTENSION_NOT_PRESENT;
     }
-    return static_cast<s32>(vkWaitForPresentKHR(handles_.device, swapchain_, present_id, timeout_ns));
+    const VkResult result = vkWaitForPresentKHR(handles_.device, swapchain_, present_id, timeout_ns);
+    if (result == VK_ERROR_DEVICE_LOST) rhi::TraceSwapchainError(*backend_, "vkWaitForPresentKHR", result);
+    return static_cast<s32>(result);
 }
 
 std::vector<std::pair<u64, u64>> VkSwapchain::PastPresentationTimes() {

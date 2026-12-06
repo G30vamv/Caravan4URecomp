@@ -80,6 +80,9 @@ namespace plume {
     // of them in VulkanDeviceExtras::optionalExtensions; the ones plume takes with no request are
     // DefaultOptionalDeviceExtensions below.
     static const std::unordered_set<std::string> OptionalDeviceExtensions = {
+        VK_EXT_DEVICE_FAULT_EXTENSION_NAME,
+        VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME,
+        VK_AMD_BUFFER_MARKER_EXTENSION_NAME,
         VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME,
         VK_EXT_SCALAR_BLOCK_LAYOUT_EXTENSION_NAME,
         VK_EXT_ROBUSTNESS_2_EXTENSION_NAME,
@@ -4168,10 +4171,16 @@ namespace plume {
 
         // Check for supported features.
         void *featuresChain = nullptr;
+        VkPhysicalDeviceFaultFeaturesEXT fault = {};
+        if (supportedOptionalExtensions.count(VK_EXT_DEVICE_FAULT_EXTENSION_NAME)) {
+            fault.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT;
+            featuresChain = &fault;
+        }
         VkPhysicalDeviceDescriptorIndexingFeatures indexingFeatures = {};
         const bool descriptorIndexingFound = supportedOptionalExtensions.find(VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME) != supportedOptionalExtensions.end();
         if (descriptorIndexingFound) {
             indexingFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES;
+            indexingFeatures.pNext = featuresChain;
             featuresChain = &indexingFeatures;
         }
 
@@ -4291,6 +4300,13 @@ namespace plume {
 
         // Build the device creation chain.
         void *createDeviceChain = nullptr;
+        if (fault.deviceFault) {
+            fault.pNext = nullptr;
+            fault.deviceFaultVendorBinary = VK_FALSE; // Only text is collected.
+            createDeviceChain = &fault;
+        } else {
+            supportedOptionalExtensions.erase(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
+        }
         const bool rayTracingSupported = rayTracingPipelineFeatures.rayTracingPipeline && accelerationStructureFeatures.accelerationStructure;
         if (rayTracingSupported) {
             rayTracingPipelineFeatures.pNext = createDeviceChain;

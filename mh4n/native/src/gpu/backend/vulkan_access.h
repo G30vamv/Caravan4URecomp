@@ -35,6 +35,7 @@ struct VulkanHandles {
     VkQueue queue = VK_NULL_HANDLE;  // the one queue the backend submits to; use it only under QueueLock
 };
 VulkanHandles Handles(const Backend& backend);
+void TraceSwapchainError(Backend& backend, const char* call, VkResult result);
 
 // The VkInstance of an instance, for creating a surface on it before the backend exists (CreateBackend
 // takes the surface). Valid while the Instance lives.

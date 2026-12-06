@@ -1,0 +1,72 @@
+Caravan4URecomp · Guía de diagnóstico
+
+Cierra el juego y el launcher. Abre Caravan4URecomp.ini en la carpeta del
+port. Busca la clave que necesitas. Si existe, cambia su valor; si falta,
+añade la línea al final. Guarda el INI y vuelve a iniciar el juego.
+Activa solo la opción relacionada con el problema que quieres reproducir.
+
+Pantalla congelada o cierre bloqueado con Vulkan
+    trace_vulkan_fault = on
+    Apagada por defecto. Durante la partida sigue el progreso de los envíos
+    gráficos. Si Vulkan comunica que perdió el dispositivo, guarda la llamada
+    que detectó el fallo, el último envío observado como terminado, las esperas
+    activas y las fases del juego y de la ventana. Añade lo que pueda informar
+    el controlador y, cuando estén disponibles, marcadores de progreso de la GPU.
+    Los marcadores pueden reducir el rendimiento mientras la traza esté activa.
+    El archivo se llama crash-vulkan-*.txt y aparece en la subcarpeta log del
+    perfil de usuario. Un cierre normal, un corte de corriente o un bloqueo
+    sin aviso de Vulkan pueden dejar únicamente el registro habitual.
+    Este ajuste solo diagnostica Vulkan. Para desactivarlo, usa off.
+
+Panel táctil o botones de la segunda pantalla
+    trace_panels = on
+    Escribe la actividad de los paneles táctiles en el registro del juego.
+    Repite el toque que falla y anota la pantalla y el botón esperados.
+
+Golpes y daño de monstruos
+    trace_hits = on
+    Registra los impactos y los pasos de aplicación del daño en una cacería.
+    Indica el arma, el monstruo y si jugabas en solitario o en línea.
+
+Filo, munición y objetos durante una cacería
+    probe_hunter = on
+    Activa el diagnóstico del cazador. F8 abre y cierra el intervalo de
+    observación. Delimita con F8 la acción que quieres revisar.
+
+Cómo compartir el resultado
+    Después del fallo, abre el launcher y entra en Sistema > Diagnóstico >
+    Crear informe. Hazlo antes de volver a jugar: el launcher incluye el log
+    actual, el anterior y los tres archivos crash-*.txt más recientes del
+    perfil. Pulsa Mostrar en la carpeta, revisa el ZIP y compártelo junto
+    con la hora aproximada y los pasos para reproducir el problema.
+    El botón crea el ZIP localmente. Tú decides a quién enviarlo.
+    Al terminar, cambia las claves activadas a off y reinicia el juego.
+
+Diagnóstico avanzado mediante la línea options del INI
+    Conserva los argumentos que ya tengas en options. Añade al final solo
+    el argumento solicitado. Por ejemplo, para medir tiempos por fotograma:
+        options = --perf-log "%EXEDIR%\rendimiento.csv"
+    Si options ya contiene argumentos, conserva una sola línea options.
+    Sustituye ARCHIVO por una ruta que puedas escribir, entre comillas.
+
+    --perf-log ARCHIVO       Tiempos del runtime por fotograma (CSV).
+    --trace-svc ARCHIVO      Llamadas a servicios del sistema emulado.
+    --trace-ipc ARCHIVO      Intercambios IPC con los servicios emulados.
+    --trace-ipc-full         Incluye bytes de entrada en la traza IPC.
+    --state-trace ARCHIVO    Estado observable por fotograma. --observable
+                             ARCHIVO selecciona las variables que se observan.
+    --capture-hid ARCHIVO    Estado de las entradas por fotograma.
+    --capture-dsp INICIO:N:ARCHIVO
+                             Captura N fotogramas del DSP desde INICIO.
+
+    También puedes añadir un ajuste del juego con --set 0:CLAVE=VALOR.
+    trace_frames=60 y trace_layout=60 registran tiempos y elementos del HUD,
+    respectivamente, cada 60 fotogramas. trace_filters=on registra filtros
+    gráficos. trace_state=on registra cambios de estado del juego; el valor
+    actions añade las acciones del cazador. Estas trazas van al log habitual.
+    Ejemplo: options = --set 0:trace_state=actions
+
+    Las capturas detalladas pueden crecer rápidamente. Usa una sesión breve
+    y quita los argumentos añadidos al terminar. Los archivos que eliges con
+    ARCHIVO se revisan y comparten aparte del ZIP. Las capturas de IPC, HID
+    o estado pueden contener datos de la sesión.

@@ -115,6 +115,21 @@ struct Backend::Impl : std::enable_shared_from_this<Backend::Impl> {
     // VK_ERROR_DEVICE_LOST was seen (DeviceLost, submit.cpp): the waits return at once from then on
     std::atomic<bool> device_lost{false};
     void DeviceLost(const char* where, int result);
+    std::function<void(const std::string&)> fault_report;
+    PFN_vkGetDeviceFaultInfoEXT get_fault = nullptr;
+    PFN_vkCmdSetCheckpointNV set_checkpoint = nullptr;
+    PFN_vkGetQueueCheckpointDataNV get_checkpoints = nullptr;
+    std::atomic<TimelineValue> observed_completed{0};
+    PFN_vkCmdWriteBufferMarkerAMD write_marker = nullptr;
+    VkBuffer marker_buffer = VK_NULL_HANDLE;
+    VmaAllocation marker_allocation = VK_NULL_HANDLE;
+    uint32_t* mapped_markers = nullptr;
+    std::atomic<uintptr_t> next_marker{0};
+    std::array<std::atomic<uint64_t>, 8> recent_batches{};
+    void Mark(VkCommandBuffer commands, uintptr_t token);
+    std::array<std::atomic<TimelineValue>, 8> trace_waits{};
+    void TraceCompletion(TimelineValue value);
+    void ReportVulkanFault(const char* where);
 
     // Command lists: reused once the value they were submitted with has passed.
     std::mutex list_mutex;
@@ -166,6 +181,7 @@ inline ThreadState* ThisThreadState(Backend::Impl& backend) {
 }
 
 struct Recorder::Impl {
+    uintptr_t trace_marker = 0;
     ~Impl();
 
     std::shared_ptr<Backend::Impl> backend;

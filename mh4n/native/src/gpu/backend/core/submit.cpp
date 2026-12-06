@@ -78,10 +78,94 @@ void ReportOwnerRuleBreach(OwnerRule rule, std::string message) {
 // screen, as MHGU for Android does), and every wait returns at once.
 void Backend::Impl::DeviceLost(const char* where, int result) {
     if (device_lost.exchange(true)) return;
-    const std::string text = fmt::format("{} ({}) after submission {} of {}", where, static_cast<int>(result),
-                                         fence_completed.load(), last_submitted.load());
+    const auto completed = fault_report && timeline ? observed_completed.load() : fence_completed.load();
+    const std::string text = fmt::format("{} ({}) after submission {} of {}", where, result, completed, last_submitted.load());
     MH4N_LOG(Critical, "RHI", "rhi: the device is lost: {}", text);
+    if (fault_report) ReportVulkanFault(where);
     core::HostDeviceLost(text);
+}
+
+void TraceSwapchainError(Backend& backend, const char* call, VkResult result) {
+    if (result == VK_ERROR_DEVICE_LOST && backend.impl().fault_report) backend.impl().DeviceLost(call, result);
+}
+
+void Backend::Impl::ReportVulkanFault(const char* where) {
+    const auto completed = timeline ? observed_completed.load() : fence_completed.load();
+    fault_report(fmt::format("VK_ERROR_DEVICE_LOST at {}; GPU {}; driver {}; last attempted submission {}; "
+                             "last observed completion {}; synchronization {}",
+                             where, caps.device_name, caps.driver_name, last_submitted.load(), completed,
+                             timeline ? "timeline" : "fences"));
+    for (auto& slot : trace_waits) {
+        if (auto value = slot.load()) fault_report(fmt::format("Active GPU wait for submission {}", value));
+    }
+    for (const auto& entry : recent_batches) {
+        const auto batch = entry.load();
+        if (batch) fault_report(fmt::format("Recent command batch {}: {}, compute prelude {}",
+            batch >> 2, (batch & 2) ? "internal" : "renderer", bool(batch & 1)));
+    }
+    if (mapped_markers) {
+        fault_report(fmt::format("AMD marker memory after loss (best effort): batch begin {}, end {}",
+                                 mapped_markers[0], mapped_markers[1]));
+    }
+    if (get_checkpoints) {
+        uint32_t count = 0;
+        get_checkpoints(vk_queue, &count, nullptr);
+        std::vector<VkCheckpointDataNV> points(std::min(count, 64u));
+        for (auto& point : points) point.sType = VK_STRUCTURE_TYPE_CHECKPOINT_DATA_NV;
+        count = static_cast<uint32_t>(points.size());
+        if (count) get_checkpoints(vk_queue, &count, points.data());
+        for (size_t i = 0; i < count && i < points.size(); ++i) {
+            const auto token = reinterpret_cast<uintptr_t>(points[i].pCheckpointMarker);
+            fault_report(fmt::format("GPU stage {:#x}: command batch {}, {}", static_cast<unsigned>(points[i].stage),
+                                     token >> 1, token & 1 ? "end" : "begin"));
+        }
+    }
+    if (!get_fault) {
+        fault_report("Driver fault details unavailable");
+        return;
+    }
+    VkDeviceFaultCountsEXT counts{};
+    counts.sType = VK_STRUCTURE_TYPE_DEVICE_FAULT_COUNTS_EXT;
+    auto result = get_fault(device->vk, &counts, nullptr);
+    if (result != VK_SUCCESS) {
+        fault_report(fmt::format("Fault count query returned {}", static_cast<int>(result)));
+        return;
+    }
+    counts.addressInfoCount = std::min(counts.addressInfoCount, 64u);
+    counts.vendorInfoCount = std::min(counts.vendorInfoCount, 64u);
+    counts.vendorBinarySize = 0;
+    std::vector<VkDeviceFaultAddressInfoEXT> addresses(counts.addressInfoCount);
+    std::vector<VkDeviceFaultVendorInfoEXT> vendors(counts.vendorInfoCount);
+    VkDeviceFaultInfoEXT info{};
+    info.sType = VK_STRUCTURE_TYPE_DEVICE_FAULT_INFO_EXT;
+    info.pAddressInfos = addresses.data();
+    info.pVendorInfos = vendors.data();
+    result = get_fault(device->vk, &counts, &info);
+    fault_report(fmt::format("Driver fault query {}: {}", static_cast<int>(result), info.description));
+    if (result != VK_SUCCESS && result != VK_INCOMPLETE) return;
+    for (size_t i = 0; i < std::min<size_t>(counts.addressInfoCount, addresses.size()); ++i) {
+        const auto& a = addresses[i];
+        fault_report(fmt::format("GPU address {:#x}, precision {}, type {}", a.reportedAddress, a.addressPrecision,
+                                 static_cast<int>(a.addressType)));
+    }
+    for (size_t i = 0; i < std::min<size_t>(counts.vendorInfoCount, vendors.size()); ++i) {
+        const auto& v = vendors[i];
+        fault_report(fmt::format("Vendor {}: code {:#x}, data {:#x}", v.description, v.vendorFaultCode, v.vendorFaultData));
+    }
+}
+
+void Backend::Impl::Mark(VkCommandBuffer commands, uintptr_t token) {
+    if (set_checkpoint) set_checkpoint(commands, reinterpret_cast<void*>(token));
+    else if (write_marker) {
+        const bool end = token & 1;
+        write_marker(commands, end ? VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                     marker_buffer, end ? sizeof(uint32_t) : 0, static_cast<uint32_t>(token >> 1));
+    }
+}
+
+void Backend::Impl::TraceCompletion(TimelineValue value) {
+    auto old = observed_completed.load(std::memory_order_relaxed);
+    while (old < value && !observed_completed.compare_exchange_weak(old, value, std::memory_order_relaxed)) {}
 }
 
 // ---- Completed value and waiting -----------------------------------------------------------------
@@ -103,6 +187,7 @@ TimelineValue Backend::Impl::Completed() {
             if (r == VK_ERROR_DEVICE_LOST) DeviceLost("the timeline's value", r);
             return fence_completed.load();
         }
+        if (fault_report) TraceCompletion(value);
         return value;
     }
     std::lock_guard lock(fence_mutex);
@@ -136,6 +221,16 @@ void Backend::Impl::WaitFor(TimelineValue value) {
         return;
     }
 #endif
+    struct ActiveWait {
+        std::atomic<TimelineValue>* slot = nullptr;
+        ~ActiveWait() { if (slot) slot->store(0); }
+    } wait;
+    if (fault_report) {
+        for (auto& slot : trace_waits) {
+            TimelineValue empty = 0;
+            if (slot.compare_exchange_strong(empty, value)) { wait.slot = &slot; break; }
+        }
+    }
     if (timeline != VK_NULL_HANDLE) {
         VkSemaphoreWaitInfo info = {};
         info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
@@ -147,7 +242,7 @@ void Backend::Impl::WaitFor(TimelineValue value) {
             DeviceLost("a wait", result);
         } else if (result != VK_SUCCESS) {
             MH4N_LOG(Error, "RHI", "rhi: vkWaitSemaphores failed with {}", static_cast<int>(result));
-        }
+        } else if (fault_report) TraceCompletion(value);
         return;
     }
     // Fences, in submission order. The wait runs in short slices under the fence mutex so that no
@@ -216,6 +311,10 @@ Recorder MakeRecorder(const std::shared_ptr<Backend::Impl>& backend, bool intern
     impl->thread = std::this_thread::get_id();
     impl->internal = internal;
     impl->list = TakeCommandList(*backend);
+    if (backend->fault_report) {
+        impl->trace_marker = (++backend->next_marker) << 1;
+        backend->Mark(impl->vulkan_list()->vk, impl->trace_marker);
+    }
 
     bool second_open = false;
     if (!internal) {
@@ -278,6 +377,7 @@ TimelineValue SubmitRecorder(Backend::Impl& backend, Recorder&& recorder, std::s
 #endif
 
     MH4N_ASSERT(!r.in_prelude, "a recorder was submitted between BeginPrelude and EndPrelude");
+    if (r.trace_marker) backend.Mark(r.vulkan_list()->vk, r.trace_marker | 1);
     r.list->end();
     // The prelude first, ended by its barrier: what its compute work wrote is visible to every graphics stage after it
     // (the index and vertex reads, the shaders' reads).
@@ -309,6 +409,8 @@ TimelineValue SubmitRecorder(Backend::Impl& backend, Recorder&& recorder, std::s
     {
         std::lock_guard submit_lock(backend.submit_mutex);
         value = ++backend.last_submitted;
+        if (r.trace_marker) backend.recent_batches[value % backend.recent_batches.size()].store(
+            (uint64_t(r.trace_marker) << 1) | (r.internal ? 2u : 0u) | (r.has_prelude ? 1u : 0u));
         std::vector<::plume::RenderCommandSemaphore*> wait_semaphores;
         std::vector<::plume::RenderBarrierStages> wait_stages;
         std::vector<uint64_t> wait_values;

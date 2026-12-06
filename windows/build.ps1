@@ -1,4 +1,4 @@
-﻿# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 G30vamv and the Caravan4URecomp contributors. Part of a MODIFIED version of 4u-native by
 # khorne-hub (https://github.com/khorne-hub/4u-native); see ADDITIONAL-TERMS and THIRD_PARTY_NOTICES.
 # Builds mh4u-win for Windows x64 with llvm-mingw (clang), CMake and Ninja, and assembles a folder to run it from.
@@ -127,6 +127,7 @@ if ($LASTEXITCODE -ne 0) { throw "build failed" }
 # the folder to run it from: the exe, SDL3 and llvm-mingw's runtime DLLs; the settings file is kept if there is one
 New-Item -ItemType Directory -Force $DistDir | Out-Null
 Copy-Item (Join-Path $BuildDir "Caravan4URecomp.exe") $DistDir -Force
+Copy-Item (Join-Path $source "DIAGNOSTICO-INI.txt") $DistDir -Force
 Copy-Item (Join-Path $sdlPrefix "bin\SDL3.dll") $DistDir -Force
 # the HD texture converter the launcher runs (mh4n_hdpack.exe, in game-tools\bin as in the package)
 New-Item -ItemType Directory -Force (Join-Path $DistDir "game-tools\bin") | Out-Null

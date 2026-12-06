@@ -371,6 +371,7 @@ struct BackendOptions {
 
     // Enable unformatted storage-image operations for the optional FidelityFX Vulkan pipelines.
     bool storage_images_without_format = false;
+    std::function<void(const std::string&)> vulkan_fault_report; // Empty disables fault diagnostics.
 };
 
 // ---- Formats (N2-27 owns QueryFormat and ChooseFormat; the enumeration is part of the interface) ----
